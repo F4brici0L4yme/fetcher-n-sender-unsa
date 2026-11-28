@@ -10,6 +10,45 @@ export class SessionExpired extends Error {}
 export class IdentityMismatch extends Error {}
 
 const EMAIL_PATTERN = /[^\s@<>()"',;]+@[^\s@<>()"',;]+\.[^\s@<>()"',;]+/g;
+const PORTAL_FETCH_TIMEOUT_MS = 20_000;
+
+interface PortalFetchEnvelope<T> {
+  kind: 'ok' | 'session_expired' | 'http_error';
+  status?: number;
+  finalUrl: string;
+  data?: T;
+}
+
+async function runPortalFetchWithRetry<T>(
+  url: string,
+  portal: string,
+  run: (safeUrl: string, timeoutMs: number) => Promise<PortalFetchEnvelope<T>>,
+  timeoutMs = PORTAL_FETCH_TIMEOUT_MS,
+): Promise<{ finalUrl: string; data: T }> {
+  const safeUrl = validatePortalLink(url, portal, true);
+  if (!safeUrl) throw new SessionExpired();
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const result = await run(safeUrl, timeoutMs);
+      if (result.kind === 'session_expired') throw new SessionExpired();
+      if (!validatePortalLink(result.finalUrl, portal, false)) throw new SessionExpired();
+      const pathname = new URL(result.finalUrl).pathname;
+      if (/\/(?:login|auth\/oauth2)\//.test(pathname)) throw new SessionExpired();
+      if (result.kind === 'http_error') {
+        if (result.status === 401 || result.status === 403) throw new SessionExpired();
+        throw new Error(`Portal HTTP ${result.status ?? 0} for ${safeUrl}`);
+      }
+      if (result.data === undefined) throw new Error(`Missing portal payload for ${safeUrl}`);
+      return { finalUrl: result.finalUrl, data: result.data };
+    } catch (error) {
+      if (error instanceof SessionExpired || error instanceof IdentityMismatch) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Portal fetch failed');
+}
 
 function normalizeObservedEmails(candidates: string[]): string[] {
   const observed = new Set<string>();
@@ -170,18 +209,169 @@ async function extractEditProfileEmails(profile: Page): Promise<string[]> {
   return normalizeObservedEmails([...inputValues, ...staticFieldValues]);
 }
 
+async function fetchProfileEmailsViaFetch(
+  page: Page,
+  portal: string,
+  target: string,
+): Promise<{ profileEmails: string[]; regionEmails: string[] } | null> {
+  try {
+    const { data } = await runPortalFetchWithRetry(target, portal, (safeUrl, timeoutMs) =>
+      page.evaluate(async ({ url, requestTimeoutMs }) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+        try {
+          const res = await fetch(url, { method: 'GET', credentials: 'include', mode: 'same-origin', redirect: 'follow', signal: controller.signal });
+          const finalUrl = res.url || url;
+          if (!res.ok) return { kind: 'http_error' as const, status: res.status, finalUrl };
+          const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+          if (doc.querySelector('body.notloggedin, form#login, input[name="username"]')) {
+            return { kind: 'session_expired' as const, finalUrl };
+          }
+          const hasLoginPrompt = doc.querySelector('.logininfo a[href*="/login/"], .usermenu .login a[href*="/login/"]');
+          if (hasLoginPrompt && !doc.querySelector('body.loggedin, .usermenu a[href*="/user/profile.php"]')) {
+            return { kind: 'session_expired' as const, finalUrl };
+          }
+          const labelPattern = /^(direcci[oó]n de correo|correo electr[oó]nico|email address|correo)$/i;
+          const collectMailto = (anchor: Element, out: string[]) => {
+            const href = anchor.getAttribute('href')?.trim() ?? '';
+            if (/^mailto:/i.test(href)) {
+              const raw = href.slice(7).split('?')[0] ?? '';
+              if (raw) {
+                out.push(raw);
+                try { out.push(decodeURIComponent(raw)); } catch { /* ignore */ }
+              }
+            }
+            const text = anchor.textContent?.trim() ?? '';
+            if (text) out.push(text);
+          };
+          const labelCandidates: string[] = [];
+          for (const node of doc.querySelectorAll('.userprofile dl dt, dl dt')) {
+            if (!labelPattern.test(node.textContent?.trim() ?? '')) continue;
+            const dd = node.nextElementSibling;
+            if (!dd) continue;
+            for (const anchor of dd.querySelectorAll('a[href^="mailto:" i]')) collectMailto(anchor, labelCandidates);
+            const ddText = dd.textContent?.trim() ?? '';
+            if (ddText) labelCandidates.push(ddText);
+          }
+          const profileMailtoCandidates: string[] = [];
+          for (const anchor of doc.querySelectorAll('.userprofile a[href^="mailto:" i]')) collectMailto(anchor, profileMailtoCandidates);
+          const profileTextCandidates: string[] = [];
+          const regex = /[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+/g;
+          for (const section of doc.querySelectorAll('.userprofile')) {
+            for (const match of (section.textContent ?? '').matchAll(regex)) profileTextCandidates.push(match[0]);
+          }
+          const regionMailtoCandidates: string[] = [];
+          for (const anchor of doc.querySelectorAll('#region-main a[href^="mailto:" i], main a[href^="mailto:" i]')) {
+            collectMailto(anchor, regionMailtoCandidates);
+          }
+          return {
+            kind: 'ok' as const,
+            finalUrl,
+            data: {
+              labelCandidates,
+              profileMailtoCandidates,
+              profileTextCandidates,
+              regionMailtoCandidates,
+            },
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { url: safeUrl, requestTimeoutMs: timeoutMs }),
+    );
+    return {
+      profileEmails: normalizeObservedEmails([...data.labelCandidates, ...data.profileMailtoCandidates, ...data.profileTextCandidates]),
+      regionEmails: normalizeObservedEmails(data.regionMailtoCandidates),
+    };
+  } catch (error) {
+    if (error instanceof SessionExpired || error instanceof IdentityMismatch) throw error;
+    return null;
+  }
+}
+
+async function fetchEditEmailsViaFetch(page: Page, portal: string, editTarget: string): Promise<string[] | null> {
+  try {
+    const { data } = await runPortalFetchWithRetry(editTarget, portal, (safeUrl, timeoutMs) =>
+      page.evaluate(async ({ url, requestTimeoutMs }) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+        try {
+          const res = await fetch(url, { method: 'GET', credentials: 'include', mode: 'same-origin', redirect: 'follow', signal: controller.signal });
+          const finalUrl = res.url || url;
+          if (!res.ok) return { kind: 'http_error' as const, status: res.status, finalUrl };
+          const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+          if (doc.querySelector('body.notloggedin, form#login, input[name="username"]')) {
+            return { kind: 'session_expired' as const, finalUrl };
+          }
+          const hasLoginPrompt = doc.querySelector('.logininfo a[href*="/login/"], .usermenu .login a[href*="/login/"]');
+          if (hasLoginPrompt && !doc.querySelector('body.loggedin, .usermenu a[href*="/user/profile.php"]')) {
+            return { kind: 'session_expired' as const, finalUrl };
+          }
+          const inputValues = Array.from(doc.querySelectorAll('input[name="email"], #id_email'))
+            .map((node) => node.getAttribute('value') ?? '');
+          const staticFieldValues: string[] = [];
+          for (const node of doc.querySelectorAll('#fitem_id_email .felement, #fitem_id_email')) {
+            for (const anchor of node.querySelectorAll('a[href^="mailto:" i]')) {
+              const href = anchor.getAttribute('href')?.trim() ?? '';
+              if (/^mailto:/i.test(href)) {
+                const raw = href.slice(7).split('?')[0] ?? '';
+                if (raw) {
+                  staticFieldValues.push(raw);
+                  try { staticFieldValues.push(decodeURIComponent(raw)); } catch { /* ignore */ }
+                }
+              }
+              const text = anchor.textContent?.trim() ?? '';
+              if (text) staticFieldValues.push(text);
+            }
+            const text = node.textContent?.trim() ?? '';
+            if (text) staticFieldValues.push(text);
+          }
+          return { kind: 'ok' as const, finalUrl, data: [...inputValues, ...staticFieldValues] };
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { url: safeUrl, requestTimeoutMs: timeoutMs }),
+    );
+    return normalizeObservedEmails(data);
+  } catch (error) {
+    if (error instanceof SessionExpired || error instanceof IdentityMismatch) throw error;
+    return null;
+  }
+}
+
 export async function verifyIdentity(page: Page, portal: string, expected: string): Promise<void> {
   const normalizedExpected = normalizeIdentity(expected);
   await requirePortalPage(page, portal);
+  const profileLink = page.locator('.usermenu a[href*="/user/profile.php"]').first();
+  const link = (await profileLink.count()) > 0
+    ? await profileLink.getAttribute('href', { timeout: 1000 }).catch(() => null)
+    : null;
+  const target = validatePortalLink(link ?? new URL('user/profile.php', portal).href, portal, true);
+  if (!target) throw new IdentityMismatch();
+
+  // Fast path: SSR fetch() on the active session page (~0.4s, zero extra Chromium tab).
+  const fetchedProfile = await fetchProfileEmailsViaFetch(page, portal, target);
+  if (fetchedProfile) {
+    const observed = [...new Set([...fetchedProfile.profileEmails, ...fetchedProfile.regionEmails])];
+    if (observed.includes(normalizedExpected)) return;
+    if (fetchedProfile.profileEmails.length > 0) throw new IdentityMismatch();
+
+    for (const editPath of ['user/edit.php', 'user/editadvanced.php']) {
+      const editTarget = validatePortalLink(new URL(editPath, portal).href, portal, true);
+      if (!editTarget) continue;
+      const editEmails = await fetchEditEmailsViaFetch(page, portal, editTarget);
+      if (!editEmails) continue;
+      if (editEmails.includes(normalizedExpected)) return;
+      if (editEmails.length > 0) throw new IdentityMismatch();
+    }
+    if (observed.length > 0) throw new IdentityMismatch();
+  }
+
+  // Fallback: dedicated Playwright tab for transient or JS-rendered profile views.
   const profile = await page.context().newPage();
-  profile.setDefaultTimeout(8000);
+  profile.setDefaultTimeout(20_000);
+  profile.setDefaultNavigationTimeout(20_000);
   try {
-    const profileLink = page.locator('.usermenu a[href*="/user/profile.php"]').first();
-    const link = (await profileLink.count()) > 0
-      ? await profileLink.getAttribute('href', { timeout: 1000 }).catch(() => null)
-      : null;
-    const target = validatePortalLink(link ?? new URL('user/profile.php', portal).href, portal, true);
-    if (!target) throw new IdentityMismatch();
     await profile.goto(target, { waitUntil: 'domcontentloaded' });
     await requirePortalPage(profile, portal);
 
@@ -295,20 +485,19 @@ function recordCourseName(courseNames: Map<string, string>, keys: Array<string |
   }
 }
 
-async function resolveCourseName(
-  page: Page,
+interface BreadcrumbCourseCandidate {
+  href: string;
+  title: string;
+  text: string;
+}
+
+function resolveCourseNameFromExtracted(
+  breadcrumbLinks: BreadcrumbCourseCandidate[],
+  headerText: string,
   portal: string,
   courseNames: ReadonlyMap<string, string>,
   assignmentTitle: string,
-): Promise<string> {
-  const breadcrumbLinks = await page
-    .locator('.breadcrumb a[href*="/course/view.php"], nav[aria-label] a[href*="/course/view.php"]')
-    .evaluateAll((nodes) => nodes.map((node) => ({
-      href: node.getAttribute('href') ?? '',
-      title: node.getAttribute('title') ?? '',
-      text: node.textContent ?? '',
-    })));
-
+): string {
   let linkHref: string | null = null;
   let linkTitle = '';
   let linkText = '';
@@ -341,16 +530,33 @@ async function resolveCourseName(
     return linkTitle;
   }
 
-  const headerText = normalizeText(
-    await page.locator('.page-header-headings').first().innerText().catch(() => ''),
-  );
+  const normalizedHeaderText = normalizeText(headerText);
   const normalizedAssignmentTitle = normalizeMatchKey(assignmentTitle);
-  const usableHeader = headerText && normalizeMatchKey(headerText) !== normalizedAssignmentTitle ? headerText : '';
+  const usableHeader = normalizedHeaderText && normalizeMatchKey(normalizedHeaderText) !== normalizedAssignmentTitle
+    ? normalizedHeaderText
+    : '';
   if (usableHeader && (!linkText || looksLikeShortname(linkText))) {
     return usableHeader;
   }
 
   return linkText || mapped || linkTitle || usableHeader;
+}
+
+async function resolveCourseName(
+  page: Page,
+  portal: string,
+  courseNames: ReadonlyMap<string, string>,
+  assignmentTitle: string,
+): Promise<string> {
+  const breadcrumbLinks = await page
+    .locator('.breadcrumb a[href*="/course/view.php"], nav[aria-label] a[href*="/course/view.php"]')
+    .evaluateAll((nodes) => nodes.map((node) => ({
+      href: node.getAttribute('href') ?? '',
+      title: node.getAttribute('title') ?? '',
+      text: node.textContent ?? '',
+    })));
+  const headerText = await page.locator('.page-header-headings').first().innerText().catch(() => '');
+  return resolveCourseNameFromExtracted(breadcrumbLinks, headerText, portal, courseNames, assignmentTitle);
 }
 
 async function hasOpenSubmissionAction(page: Page): Promise<boolean> {
@@ -463,6 +669,167 @@ export async function captureAssignments(page: Page, portal: string): Promise<Ca
   return (await captureAssignmentsDetailed(page, portal)).assignments;
 }
 
+async function fetchCoursePageViaFetch(page: Page, url: string, portal: string) {
+  return runPortalFetchWithRetry(url, portal, (safeUrl, timeoutMs) =>
+    page.evaluate(async ({ targetUrl, requestTimeoutMs }) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'GET',
+          credentials: 'include',
+          mode: 'same-origin',
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        const finalUrl = res.url || targetUrl;
+        if (!res.ok) return { kind: 'http_error' as const, status: res.status, finalUrl };
+        const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+        if (doc.querySelector('body.notloggedin, form#login, input[name="username"]')) {
+          return { kind: 'session_expired' as const, finalUrl };
+        }
+        const hasLoginPrompt = doc.querySelector('.logininfo a[href*="/login/"], .usermenu .login a[href*="/login/"]');
+        if (hasLoginPrompt && !doc.querySelector('body.loggedin, .usermenu a[href*="/user/profile.php"]')) {
+          return { kind: 'session_expired' as const, finalUrl };
+        }
+        const resolveAll = (selector: string) =>
+          Array.from(doc.querySelectorAll(selector))
+            .map((node) => node.getAttribute('href') ?? '')
+            .filter(Boolean)
+            .map((href) => {
+              try { return new URL(href, finalUrl).href; } catch { return ''; }
+            })
+            .filter(Boolean);
+        const h1List = doc.querySelectorAll('h1');
+        const lastH1 = h1List.length ? h1List[h1List.length - 1] : null;
+        const headingEl = doc.querySelector('.page-header-headings h1') ?? doc.querySelector('#page-header h1') ?? lastH1;
+        return {
+          kind: 'ok' as const,
+          finalUrl,
+          data: {
+            heading: headingEl?.textContent ?? '',
+            activityHrefs: resolveAll('a[href*="/mod/assign/view.php"]'),
+            courseHrefs: resolveAll('a[href*="/course/view.php"]'),
+            userHrefs: resolveAll('a[href*="/user/view.php"]'),
+            nextHrefs: resolveAll('.pagination a[href], .paging a[href], a[rel="next"]'),
+          },
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, { targetUrl: safeUrl, requestTimeoutMs: timeoutMs }),
+  );
+}
+
+async function fetchActivityPageViaFetch(page: Page, url: string, portal: string) {
+  return runPortalFetchWithRetry(url, portal, (safeUrl, timeoutMs) =>
+    page.evaluate(async ({ targetUrl, requestTimeoutMs }) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'GET',
+          credentials: 'include',
+          mode: 'same-origin',
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        const finalUrl = res.url || targetUrl;
+        if (!res.ok) return { kind: 'http_error' as const, status: res.status, finalUrl };
+        const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+        if (doc.querySelector('body.notloggedin, form#login, input[name="username"]')) {
+          return { kind: 'session_expired' as const, finalUrl };
+        }
+        const hasLoginPrompt = doc.querySelector('.logininfo a[href*="/login/"], .usermenu .login a[href*="/login/"]');
+        if (hasLoginPrompt && !doc.querySelector('body.loggedin, .usermenu a[href*="/user/profile.php"]')) {
+          return { kind: 'session_expired' as const, finalUrl };
+        }
+
+        const hasSubmissionStatusTable = doc.querySelectorAll('.submissionstatustable').length > 0;
+        const hasRestrictionMarker = doc.querySelectorAll('.errorbox, .errormessage, [data-rel="fatalerror"], .availabilityinfo').length > 0;
+
+        let rawStatus = '';
+        const statusTableCandidates: string[] = [];
+        const tableLabelPattern = /^(?:fecha de entrega|fecha l[ií]mite|vencimiento|cierre|due(?:\s+date)?)$/i;
+        const statusLabelPattern = /^(?:estado de la entrega|estado de entrega|submission status)$/i;
+        for (const row of doc.querySelectorAll('.submissionstatustable tr')) {
+          const firstCell = row.querySelector('th, td');
+          const label = (firstCell?.textContent ?? '').replace(/\s+/g, ' ').trim().replace(/:$/, '');
+          const value = (row.querySelector('td:last-child')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+          if (!rawStatus && statusLabelPattern.test(label)) rawStatus = value;
+          if (tableLabelPattern.test(label) && value) statusTableCandidates.push(value);
+        }
+
+        const activityDateCandidates: string[] = [];
+        const seenDates = new Set<string>();
+        const activityDatePattern = /^(?:cierre|vencimiento|fecha de entrega|fecha l[ií]mite|due(?:\s+date)?)\s*:\s*(.+)$/i;
+        const pushDate = (raw: string) => {
+          const collapsed = raw.replace(/\s+/g, ' ').trim();
+          const match = collapsed.match(activityDatePattern);
+          if (!match?.[1]) return;
+          const value = match[1].trim();
+          if (value && !seenDates.has(value)) {
+            seenDates.add(value);
+            activityDateCandidates.push(value);
+          }
+        };
+        for (const container of doc.querySelectorAll('.activity-dates, [data-region="activity-dates"]')) {
+          const rows = Array.from(container.querySelectorAll('div, p, li, tr')).filter(
+            (el) => !el.querySelector('div, p, li, tr'),
+          );
+          if (rows.length > 0) {
+            for (const row of rows) pushDate(row.textContent ?? '');
+          } else {
+            for (const line of (container.textContent ?? '').split(/\r?\n/)) pushDate(line);
+          }
+        }
+
+        const h1List = doc.querySelectorAll('h1');
+        const lastH1 = h1List.length ? h1List[h1List.length - 1] : null;
+        const titleEl = doc.querySelector('.page-header-headings h1') ?? doc.querySelector('[role="main"] h1') ?? lastH1;
+        const breadcrumbLinks = Array.from(
+          doc.querySelectorAll('.breadcrumb a[href*="/course/view.php"], nav[aria-label] a[href*="/course/view.php"]'),
+        ).map((node) => {
+          const rawHref = node.getAttribute('href') ?? '';
+          let resolvedHref = rawHref;
+          try { if (rawHref) resolvedHref = new URL(rawHref, finalUrl).href; } catch { /* keep raw */ }
+          return {
+            href: resolvedHref,
+            title: node.getAttribute('title') ?? '',
+            text: node.textContent ?? '',
+          };
+        });
+        const pageHeaderText = doc.querySelector('.page-header-headings')?.textContent ?? '';
+        const hasOpenSubmission = Array.from(
+          doc.querySelectorAll('button, input[type="submit"], a.btn, a[href*="action=editsubmission"]'),
+        ).some((node) => {
+          const href = node.getAttribute('href') ?? '';
+          if (href.includes('action=editsubmission')) return true;
+          const label = (node.textContent || node.getAttribute('value') || '').replace(/\s+/g, ' ').trim();
+          return /^(?:agregar entrega|a[ñn]adir env[ií]o|editar entrega|add submission|edit submission)$/i.test(label);
+        });
+
+        return {
+          kind: 'ok' as const,
+          finalUrl,
+          data: {
+            hasSubmissionStatusTable,
+            hasRestrictionMarker,
+            rawStatus,
+            title: titleEl?.textContent ?? '',
+            breadcrumbLinks,
+            pageHeaderText,
+            deadlineCandidates: [...statusTableCandidates, ...activityDateCandidates],
+            hasOpenSubmission,
+          },
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, { targetUrl: safeUrl, requestTimeoutMs: timeoutMs }),
+  );
+}
+
 export async function captureAssignmentsDetailed(page: Page, portal: string): Promise<CaptureAssignmentsOutcome> {
   const courses = new Set<string>();
   const courseNames = new Map<string, string>();
@@ -472,6 +839,55 @@ export async function captureAssignmentsDetailed(page: Page, portal: string): Pr
   const myCoursesUrl = new URL('my/courses.php', portal).href;
   const queue = [myUrl, myCoursesUrl];
   let seededProfileFallback = false;
+
+  const recordCourseAndLinks = (
+    url: string,
+    finalUrlRaw: string,
+    heading: string,
+    activityHrefs: string[],
+    courseHrefs: string[],
+    userHrefs: string[],
+    nextHrefs: string[],
+  ) => {
+    const targetPathname = new URL(url).pathname;
+    const currentPathname = new URL(finalUrlRaw).pathname;
+    const idKey = courseIdKey(url) ?? courseIdKey(finalUrlRaw);
+    if (idKey) {
+      const finalUrl = validatePortalLink(finalUrlRaw, portal, true);
+      recordCourseName(courseNames, [url, finalUrl, idKey], heading);
+    }
+    for (const rawActivity of activityHrefs) {
+      const canonical = canonicalizeAssignmentUrl(rawActivity, portal);
+      if (canonical) activities.add(canonical);
+    }
+    for (const rawCourse of courseHrefs) {
+      const course = validatePortalLink(rawCourse, portal, true);
+      if (course && !courses.has(course)) { courses.add(course); queue.push(course); }
+    }
+    if (targetPathname.endsWith('/user/profile.php') || currentPathname.endsWith('/user/profile.php')) {
+      for (const rawUser of userHrefs) {
+        const userLink = validatePortalLink(rawUser, portal, true);
+        if (!userLink) continue;
+        const courseId = new URL(userLink).searchParams.get('course')?.trim();
+        if (!courseId || !/^\d+$/.test(courseId)) continue;
+        const canonicalCourse = validatePortalLink(new URL(`course/view.php?id=${courseId}`, portal).href, portal, true);
+        if (canonicalCourse && !courses.has(canonicalCourse)) {
+          courses.add(canonicalCourse);
+          queue.push(canonicalCourse);
+        }
+      }
+    }
+    for (const rawNext of nextHrefs) {
+      const next = validatePortalLink(rawNext, portal, true);
+      if (next && !visited.has(next)) queue.push(next);
+    }
+    if (!seededProfileFallback && visited.has(myUrl) && visited.has(myCoursesUrl) && courses.size === 0) {
+      seededProfileFallback = true;
+      const profileUrl = validatePortalLink(new URL('user/profile.php', portal).href, portal, true);
+      if (profileUrl && !visited.has(profileUrl)) queue.push(profileUrl);
+    }
+    if (courses.size > 50 || activities.size > 500) throw new Error('Capture activity limit exceeded');
+  };
 
   const inspectCourseOrDashboardPage = async (targetPage: Page, url: string) => {
     await targetPage.goto(url, { waitUntil: 'domcontentloaded' });
@@ -484,38 +900,14 @@ export async function captureAssignmentsDetailed(page: Page, portal: string): Pr
       await targetPage.locator('a[href*="/course/view.php"]').first().waitFor({ state: 'attached', timeout: 2500 }).catch(() => undefined);
     }
     const idKey = courseIdKey(url) ?? courseIdKey(targetPage.url());
-    if (idKey) {
-      const heading = await extractCourseHeading(targetPage);
-      const finalUrl = validatePortalLink(targetPage.url(), portal, true);
-      recordCourseName(courseNames, [url, finalUrl, idKey], heading);
-    }
-    for (const activity of await links(targetPage, 'a[href*="/mod/assign/view.php"]', portal)) {
-      const canonical = canonicalizeAssignmentUrl(activity, portal);
-      if (canonical) activities.add(canonical);
-    }
-    for (const course of await links(targetPage, 'a[href*="/course/view.php"]', portal)) {
-      if (!courses.has(course)) { courses.add(course); queue.push(course); }
-    }
-    if (targetPathname.endsWith('/user/profile.php') || currentPathname.endsWith('/user/profile.php')) {
-      for (const userLink of await links(targetPage, 'a[href*="/user/view.php"]', portal)) {
-        const courseId = new URL(userLink).searchParams.get('course')?.trim();
-        if (!courseId || !/^\d+$/.test(courseId)) continue;
-        const canonicalCourse = validatePortalLink(new URL(`course/view.php?id=${courseId}`, portal).href, portal, true);
-        if (canonicalCourse && !courses.has(canonicalCourse)) {
-          courses.add(canonicalCourse);
-          queue.push(canonicalCourse);
-        }
-      }
-    }
-    for (const next of await links(targetPage, '.pagination a[href], .paging a[href], a[rel="next"]', portal)) {
-      if (!visited.has(next)) queue.push(next);
-    }
-    if (!seededProfileFallback && visited.has(myUrl) && visited.has(myCoursesUrl) && courses.size === 0) {
-      seededProfileFallback = true;
-      const profileUrl = validatePortalLink(new URL('user/profile.php', portal).href, portal, true);
-      if (profileUrl && !visited.has(profileUrl)) queue.push(profileUrl);
-    }
-    if (courses.size > 50 || activities.size > 500) throw new Error('Capture activity limit exceeded');
+    const heading = idKey ? await extractCourseHeading(targetPage) : '';
+    const activityHrefs = await links(targetPage, 'a[href*="/mod/assign/view.php"]', portal);
+    const courseHrefs = await links(targetPage, 'a[href*="/course/view.php"]', portal);
+    const userHrefs = (targetPathname.endsWith('/user/profile.php') || currentPathname.endsWith('/user/profile.php'))
+      ? await links(targetPage, 'a[href*="/user/view.php"]', portal)
+      : [];
+    const nextHrefs = await links(targetPage, '.pagination a[href], .paging a[href], a[rel="next"]', portal);
+    recordCourseAndLinks(url, targetPage.url(), heading, activityHrefs, courseHrefs, userHrefs, nextHrefs);
   };
 
   // Phase 1: discover dashboards / profile fallback on the primary tab.
@@ -527,88 +919,118 @@ export async function captureAssignmentsDetailed(page: Page, portal: string): Pr
     await inspectCourseOrDashboardPage(page, url);
   }
 
-  // Phase 2: crawl discovered courses & pagination with bounded concurrency (3 tabs).
+  // Phase 2: crawl discovered courses & pagination via fast SSR fetch() (concurrency = 2, zero extra tabs).
   if (queue.length > 0) {
-    const coursePool = await Promise.all([page, page.context().newPage(), page.context().newPage()]);
-    try {
-      let activeWorkers = 0;
-      const nextCourseUrl = (): string | undefined => {
-        while (queue.length) {
-          const candidate = queue.shift()!;
-          if (visited.has(candidate)) continue;
-          if (visited.size >= 150) throw new Error('Capture pagination limit exceeded');
-          visited.add(candidate);
-          return candidate;
-        }
-        return undefined;
-      };
-      await Promise.all(coursePool.map(async (workerPage) => {
-        for (;;) {
-          const nextUrl = nextCourseUrl();
-          if (!nextUrl) {
-            if (activeWorkers === 0) return;
-            await workerPage.waitForTimeout(40);
-            continue;
-          }
-          activeWorkers += 1;
-          try {
-            await inspectCourseOrDashboardPage(workerPage, nextUrl);
-          } finally {
-            activeWorkers -= 1;
-          }
-        }
-      }));
-    } finally {
-      for (const extra of coursePool.slice(1)) {
-        await extra.close().catch(() => undefined);
+    let activeWorkers = 0;
+    const nextCourseUrl = (): string | undefined => {
+      while (queue.length) {
+        const candidate = queue.shift()!;
+        if (visited.has(candidate)) continue;
+        if (visited.size >= 150) throw new Error('Capture pagination limit exceeded');
+        visited.add(candidate);
+        return candidate;
       }
-    }
+      return undefined;
+    };
+    const courseWorkers = Array.from({ length: 2 }, async () => {
+      for (;;) {
+        const nextUrl = nextCourseUrl();
+        if (!nextUrl) {
+          if (activeWorkers === 0) return;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        activeWorkers += 1;
+        try {
+          const { finalUrl, data } = await fetchCoursePageViaFetch(page, nextUrl, portal);
+          recordCourseAndLinks(
+            nextUrl,
+            finalUrl,
+            normalizeText(data.heading),
+            data.activityHrefs,
+            data.courseHrefs,
+            data.userHrefs,
+            data.nextHrefs,
+          );
+        } finally {
+          activeWorkers -= 1;
+        }
+      }
+    });
+    await Promise.all(courseWorkers);
   }
 
-  // Phase 3: inspect discovered assignment pages with bounded concurrency (4 tabs).
+  // Phase 3: inspect discovered assignment pages via fast SSR fetch() (concurrency = 2, DOM fallback only if needed).
   const assignments: CapturedAssignment[] = [];
   const submittedExternalIds: string[] = [];
+  const domFallbackUrls: string[] = [];
   const activityList = Array.from(activities);
   if (activityList.length > 0) {
-    const tabCount = Math.min(4, activityList.length);
-    const activityTabs: Page[] = [page];
-    for (let i = 1; i < tabCount; i += 1) {
-      activityTabs.push(await page.context().newPage());
-    }
-    try {
-      let cursor = 0;
-      await Promise.all(activityTabs.map(async (workerPage) => {
-        for (;;) {
-          const index = cursor;
-          if (index >= activityList.length) return;
-          cursor += 1;
-          const activityUrl = activityList[index]!;
-          await workerPage.goto(activityUrl, { waitUntil: 'domcontentloaded' });
-          await requirePortalPage(workerPage, portal);
-          if (await isRestrictedActivity(workerPage)) continue;
-          const observation = await assignmentObservation(workerPage);
-          const externalId = new URL(activityUrl).searchParams.get('id');
-          if (observation.state === 'submitted') {
-            if (externalId && /^\d+$/.test(externalId)) submittedExternalIds.push(externalId);
-            continue;
-          }
-          if (observation.state === 'closed') continue;
-          const title = await extractAssignmentTitle(workerPage);
-          const course = await resolveCourseName(workerPage, portal, courseNames, title);
-          if (!externalId || !/^\d+$/.test(externalId) || !title || !course) throw new Error('Missing assignment identity');
-          const parsedDeadline = await extractDeadline(workerPage);
-          const deadline = parsedDeadline
-            && !visibleDeadline(parsedDeadline, new Date())
-            && await hasOpenSubmissionAction(workerPage)
-            ? null
-            : parsedDeadline;
-          assignments.push({ externalId, title, course, activityUrl, deadline, destination: 'aula_virtual' });
+    const workerCount = Math.min(2, activityList.length);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = cursor;
+        if (index >= activityList.length) return;
+        cursor += 1;
+        const activityUrl = activityList[index]!;
+        const { data } = await fetchActivityPageViaFetch(page, activityUrl, portal);
+        const title = normalizeText(data.title);
+        if (!data.hasSubmissionStatusTable && !data.hasRestrictionMarker && !title) {
+          domFallbackUrls.push(activityUrl);
+          continue;
         }
-      }));
-    } finally {
-      for (const extra of activityTabs.slice(1)) {
-        await extra.close().catch(() => undefined);
+        if (!data.hasSubmissionStatusTable && data.hasRestrictionMarker) continue;
+        const state = classifySubmissionStatus(normalizeText(data.rawStatus));
+        const externalId = new URL(activityUrl).searchParams.get('id');
+        if (state === 'submitted') {
+          if (externalId && /^\d+$/.test(externalId)) submittedExternalIds.push(externalId);
+          continue;
+        }
+        if (state === 'closed') continue;
+        const course = resolveCourseNameFromExtracted(
+          data.breadcrumbLinks,
+          data.pageHeaderText,
+          portal,
+          courseNames,
+          title,
+        );
+        if (!externalId || !/^\d+$/.test(externalId) || !title || !course) throw new Error('Missing assignment identity');
+        let parsedDeadline: string | null = null;
+        for (const candidate of data.deadlineCandidates) {
+          const parsed = parseMoodleDeadline(candidate);
+          if (parsed) { parsedDeadline = parsed; break; }
+        }
+        const deadline = parsedDeadline
+          && !visibleDeadline(parsedDeadline, new Date())
+          && data.hasOpenSubmission
+          ? null
+          : parsedDeadline;
+        assignments.push({ externalId, title, course, activityUrl, deadline, destination: 'aula_virtual' });
       }
+    }));
+
+    for (const activityUrl of domFallbackUrls) {
+      await page.goto(activityUrl, { waitUntil: 'domcontentloaded' });
+      await requirePortalPage(page, portal);
+      if (await isRestrictedActivity(page)) continue;
+      const observation = await assignmentObservation(page);
+      const externalId = new URL(activityUrl).searchParams.get('id');
+      if (observation.state === 'submitted') {
+        if (externalId && /^\d+$/.test(externalId)) submittedExternalIds.push(externalId);
+        continue;
+      }
+      if (observation.state === 'closed') continue;
+      const title = await extractAssignmentTitle(page);
+      const course = await resolveCourseName(page, portal, courseNames, title);
+      if (!externalId || !/^\d+$/.test(externalId) || !title || !course) throw new Error('Missing assignment identity');
+      const parsedDeadline = await extractDeadline(page);
+      const deadline = parsedDeadline
+        && !visibleDeadline(parsedDeadline, new Date())
+        && await hasOpenSubmissionAction(page)
+        ? null
+        : parsedDeadline;
+      assignments.push({ externalId, title, course, activityUrl, deadline, destination: 'aula_virtual' });
     }
   }
   return { assignments, submittedExternalIds };

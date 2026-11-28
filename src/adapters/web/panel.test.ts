@@ -12,6 +12,9 @@ import {
 } from '../../core/application/tasks';
 import { ApplicationError, JobView, TaskView } from '../../core/domain/model';
 import { PanelModule } from './panel.module';
+import { presentAutoSync } from './panel.presenter';
+import { AUTO_SYNC_MONITOR } from '../../core/application/ports/agent';
+import { PERSONAL_SESSION } from '../../core/application/ports/browser-session';
 
 const identifiers = {
   task: '0ecd25cb-61f5-49a7-83b9-bdb97e5afdb0',
@@ -189,4 +192,73 @@ test('panel MVC usa los casos de uso y respeta la autorización y los errores de
   assert.match(agendaWithConfirmed, /Completadas[\s\S]*Informe de prueba/);
   task.currentPdf = { pdfId: identifiers.oldPdf, originalName: 'informe.pdf', sha256: 'test' };
   assert.match(await read(path), new RegExp('name="pdfId" value="' + identifiers.oldPdf + '"'));
+});
+
+test('panel /sesion muestra el error de auto-sync con botón de reintento cuando falla la sincronización', async (t) => {
+  const presented = presentAutoSync({
+    enabled: true,
+    intervalSeconds: 45,
+    lastSyncAt: null,
+    nextSyncAt: '2026-11-28T20:15:00.000Z',
+    running: false,
+    lastError: 'No se pudieron consultar las tareas.',
+  });
+  assert.equal(presented.lastError, 'No se pudieron consultar las tareas.');
+  assert.equal(presented.intervalLabel, 'cada 45 s');
+
+  const accountId = 'alumno-session';
+  const providers = [
+    { provide: PERSONAL_SESSION, useValue: {
+      current() { return accountId; },
+      async status() {
+        return {
+          accountId,
+          state: 'connected' as const,
+          busy: false,
+          message: 'Sesión conectada. Las operaciones se ejecutan en segundo plano.',
+          viewer: null,
+        };
+      },
+    } },
+    { provide: AUTO_SYNC_MONITOR, useValue: {
+      status() {
+        return {
+          enabled: true,
+          intervalSeconds: 45,
+          lastSyncAt: null,
+          nextSyncAt: '2026-11-28T20:15:00.000Z',
+          running: false,
+          lastError: 'No se pudieron consultar las tareas.',
+        };
+      },
+      touchActivity() {},
+    } },
+    { provide: BuscarTareas, useValue: { async execute() { return { jobId: identifiers.search }; } } },
+    { provide: ListarTareas, useValue: { async execute() { return []; } } },
+    { provide: VerTarea, useValue: { async execute() { throw new ApplicationError('not_found', 'no'); } } },
+    { provide: CargarPdf, useValue: { async execute() { throw new ApplicationError('invalid_pdf', 'no'); } } },
+    { provide: SolicitarEntrega, useValue: { async execute() { return { jobId: identifiers.delivery }; } } },
+    { provide: ConsultarTrabajo, useValue: { async execute() { throw new ApplicationError('not_found', 'no'); } } },
+    { provide: ConsultarUltimaBusqueda, useValue: { async execute() { return null; } } },
+  ];
+
+  @Module({})
+  class SessionErrorCore {}
+  const sessionCore: DynamicModule = { module: SessionErrorCore, providers, exports: providers.map((p) => p.provide) };
+
+  @Module({ imports: [PanelModule.register(sessionCore, accountId, false)] })
+  class SessionTestModule {}
+
+  const app = await NestFactory.create<NestExpressApplication>(SessionTestModule, { logger: false });
+  app.engine('hbs', engine({ extname: '.hbs', defaultLayout: false }));
+  app.setBaseViewsDir(join(__dirname, 'views'));
+  app.setViewEngine('hbs');
+  await app.listen(0, '127.0.0.1');
+  t.after(() => app.close());
+
+  const address = app.getHttpServer().address();
+  assert.ok(address && typeof address !== 'string');
+  const html = await (await fetch(`http://127.0.0.1:${address.port}/sesion`)).text();
+  assert.match(html, /No se pudieron consultar las tareas\./);
+  assert.match(html, /action="\/busquedas"[\s\S]*?>Reintentar sincronización</);
 });

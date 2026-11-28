@@ -44,6 +44,8 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
   private lastSyncAt: string | null = null;
   private nextSyncMs = 0;
   private syncRunning = false;
+  private consecutiveSyncFailures = 0;
+  private lastSyncError: string | null = null;
   private lastActivityMs = Date.now();
   private unsubscribeConnected?: () => void;
 
@@ -82,6 +84,7 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
       lastSyncAt: this.lastSyncAt,
       nextSyncAt: enabled && this.nextSyncMs > 0 ? new Date(this.nextSyncMs).toISOString() : null,
       running: this.syncRunning,
+      lastError: this.lastSyncError,
     };
   }
 
@@ -90,6 +93,9 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
       await this.browser.initialize();
       this.unsubscribeConnected = this.browser.onConnected(() => {
         this.touchActivity();
+        this.consecutiveSyncFailures = 0;
+        this.lastSyncError = null;
+        this.syncRunning = false;
         this.lastConnectedAccount = null;
         this.nextSyncMs = 0;
         clearTimeout(this.timer);
@@ -103,11 +109,14 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
 
   private async maybeScheduleAutoSync() {
     if (!this.enabled || !this.browser || this.autoSyncIntervalSeconds <= 0) return;
+    if (this.syncRunning) return;
     const state = await this.browser.status();
     if (state.state !== 'connected') {
       this.lastConnectedAccount = null;
       this.nextSyncMs = 0;
       this.syncRunning = false;
+      this.consecutiveSyncFailures = 0;
+      this.lastSyncError = null;
       return;
     }
     if (state.busy) return;
@@ -117,21 +126,18 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
     const due = this.nextSyncMs > 0 && now >= this.nextSyncMs;
     if (!justConnected && !due) return;
 
-    const intervalSec = this.effectiveIntervalSeconds();
     const latest = await this.latestSearch.execute(state.accountId);
     if (latest && (latest.state === 'queued' || latest.state === 'running')) {
       this.lastConnectedAccount = state.accountId;
-      this.nextSyncMs = now + intervalSec * 1000;
+      this.nextSyncMs = 0;
       this.syncRunning = true;
       return;
     }
 
     this.lastConnectedAccount = state.accountId;
     this.syncRunning = true;
+    this.nextSyncMs = 0;
     await this.search.execute(state.accountId);
-    const stamp = Date.now();
-    this.lastSyncAt = new Date(stamp).toISOString();
-    this.nextSyncMs = stamp + intervalSec * 1000;
   }
 
   private poll() {
@@ -143,8 +149,20 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
         const latest = await this.latestSearch.execute(accountId).catch(() => null);
         if (!latest || (latest.state !== 'queued' && latest.state !== 'running')) {
           this.syncRunning = false;
+          const now = Date.now();
+          const baseSec = this.effectiveIntervalSeconds();
           if (latest?.state === 'completed') {
-            this.lastSyncAt = new Date().toISOString();
+            this.consecutiveSyncFailures = 0;
+            this.lastSyncError = null;
+            this.lastSyncAt = new Date(now).toISOString();
+            this.nextSyncMs = now + baseSec * 1000;
+          } else if (latest?.state === 'failed') {
+            this.consecutiveSyncFailures += 1;
+            this.lastSyncError = latest.summary || 'No se pudieron consultar las tareas.';
+            const backoffSec = Math.min(Math.max(30, baseSec) * Math.pow(2, Math.min(this.consecutiveSyncFailures - 1, 2)), 300);
+            this.nextSyncMs = now + backoffSec * 1000;
+          } else {
+            this.nextSyncMs = 0;
           }
         }
       }

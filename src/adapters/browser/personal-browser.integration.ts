@@ -2097,3 +2097,204 @@ test('Moodle 4.x show_recent_repository() race, private-repo switch, and read-on
     );
   }
 });
+
+test('personal browser disconnect cancels in-flight fetch cleanly and allows reconnect', async (t) => {
+  assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
+  const url = new URL(process.env.DATABASE_URL);
+  const database = 'browser_test_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({ connectionString: url.href });
+  await admin.query('create database ' + database);
+  url.pathname = '/' + database;
+  const pool = new Pool({ connectionString: url.href });
+  await migrate(drizzle(pool), { migrationsFolder: 'src/adapters/persistence/migrations' });
+  const root = await mkdtemp(join(tmpdir(), 'personal-browser-cancel-'));
+  t.diagnostic('Browser scratch for parent cleanup: ' + root);
+
+  let releaseSlowCourse!: () => void;
+  const slowCourseGate = new Promise<void>((resolve) => { releaseSlowCourse = resolve; });
+  let slowCourseReached = false;
+
+  const launch = async (profile: string, headless: boolean): Promise<BrowserContext> => {
+    const context = await chromium.launchPersistentContext(profile, {
+      headless: true,
+      chromiumSandbox: true,
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    });
+    if (!headless) await context.addCookies([{ name: 'MoodleSession', value: 'synthetic-session', url: portal }]);
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const u = new URL(request.url());
+      if (u.origin !== new URL(portal).origin) return route.abort();
+      if (!(await request.headerValue('cookie'))?.includes('MoodleSession=synthetic-session')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<form id="login"><input name="username"></form>' });
+      }
+      if (u.pathname.endsWith('/user/profile.php')) {
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<body class="loggedin"><div class="userprofile"><dl><dt>Correo</dt><dd><a href="mailto:${email}">${email}</a></dd></dl></div></body>`,
+        });
+      }
+      if (u.pathname.endsWith('/course/view.php')) {
+        slowCourseReached = true;
+        await slowCourseGate;
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div><h1>Curso Lento</h1></body>`,
+        });
+      }
+      const body = u.pathname.endsWith('/my/') || u.pathname.endsWith('/my/courses.php')
+        ? `<a href="${portal}course/view.php?id=10">Curso Lento</a>`
+        : '<main>Portal</main>';
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div>${body}</body>`,
+      });
+    });
+    return context;
+  };
+
+  const browser = new PersonalBrowser(pool, {
+    portalUrl: portal,
+    profileDir: join(root, 'profiles'),
+    accountNamespace: 'personal-cancel-fetch',
+    initialAccountId: 'initial',
+    viewer: { async start() {}, async stop() {} },
+  }, { launch, loginTimeoutMs: 15000, loginPollMs: 20 });
+
+  t.after(async () => {
+    releaseSlowCourse();
+    await browser.close();
+    await pool.end();
+    await admin.query('drop database ' + database);
+    await admin.end();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await browser.initialize();
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  assert.equal((await browser.status()).state, 'connected');
+
+  const accountId = browser.current();
+  const inFlightFetch = browser.fetch({ jobId: 'slow-fetch', accountId });
+  for (let n = 0; n < 200 && !slowCourseReached; n++) await sleep(25);
+  assert.equal(slowCourseReached, true, 'Expected in-flight fetch to reach slow course');
+
+  const disconnected = await browser.disconnect();
+  assert.equal(disconnected.state, 'disconnected');
+  assert.equal(disconnected.busy, false);
+
+  const fetchOutcome = await inFlightFetch;
+  assert.equal(fetchOutcome.kind, 'unavailable');
+
+  // Reconnecting afterwards succeeds cleanly.
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  assert.equal((await browser.status()).state, 'connected');
+});
+
+test('personal browser SSR fetch crawls courses/assignments fast and flags login redirect as session_expired', async (t) => {
+  assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
+  const url = new URL(process.env.DATABASE_URL);
+  const database = 'browser_test_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({ connectionString: url.href });
+  await admin.query('create database ' + database);
+  url.pathname = '/' + database;
+  const pool = new Pool({ connectionString: url.href });
+  await migrate(drizzle(pool), { migrationsFolder: 'src/adapters/persistence/migrations' });
+  const root = await mkdtemp(join(tmpdir(), 'personal-browser-ssr-'));
+  t.diagnostic('Browser scratch for parent cleanup: ' + root);
+
+  let expireDuringActivityFetch = false;
+
+  const launch = async (profile: string, headless: boolean): Promise<BrowserContext> => {
+    const context = await chromium.launchPersistentContext(profile, {
+      headless: true,
+      chromiumSandbox: true,
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    });
+    if (!headless) await context.addCookies([{ name: 'MoodleSession', value: 'synthetic-session', url: portal }]);
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const u = new URL(request.url());
+      if (u.origin !== new URL(portal).origin) return route.abort();
+      if (!(await request.headerValue('cookie'))?.includes('MoodleSession=synthetic-session')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<form id="login"><input name="username"></form>' });
+      }
+      if (u.pathname.endsWith('/user/profile.php')) {
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<body class="loggedin"><div class="userprofile"><dl><dt>Correo</dt><dd><a href="mailto:${email}">${email}</a></dd></dl></div></body>`,
+        });
+      }
+      if (u.pathname.endsWith('/course/view.php')) {
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<body class="loggedin"><div class="usermenu"><a href="/2099B/user/profile.php">Perfil</a></div><div class="page-header-headings"><h1>Curso SSR</h1></div><a href="/2099B/mod/assign/view.php?id=501">Abierta</a><a href="/2099B/mod/assign/view.php?id=502">Entregada</a><a href="/2099B/mod/assign/view.php?id=503">Restringida</a></body>`,
+        });
+      }
+      if (u.pathname.endsWith('/mod/assign/view.php')) {
+        const id = u.searchParams.get('id');
+        if (expireDuringActivityFetch && id === '502') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: '<form id="login"><input name="username"></form>',
+          });
+        }
+        if (id === '503') {
+          return route.fulfill({
+            contentType: 'text/html; charset=utf-8',
+            body: '<body class="loggedin"><div class="availabilityinfo">No disponible</div></body>',
+          });
+        }
+        const submitted = id === '502';
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<body class="loggedin"><div class="usermenu"><a href="/2099B/user/profile.php">Perfil</a></div><div class="page-header-headings"><h1>Tarea ${id}</h1></div><nav class="breadcrumb"><a href="/2099B/course/view.php?id=20">Curso SSR</a></nav><div class="submissionstatustable"><table><tr><th>Estado de la entrega</th><td>${submitted ? 'Enviado para calificar' : 'Todavía no se han realizado envíos'}</td></tr></table></div></body>`,
+        });
+      }
+      const body = u.pathname.endsWith('/my/') || u.pathname.endsWith('/my/courses.php')
+        ? `<a href="${portal}course/view.php?id=20">Curso SSR</a>`
+        : '<main>Portal</main>';
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div>${body}</body>`,
+      });
+    });
+    return context;
+  };
+
+  const browser = new PersonalBrowser(pool, {
+    portalUrl: portal,
+    profileDir: join(root, 'profiles'),
+    accountNamespace: 'personal-ssr-capture',
+    initialAccountId: 'initial',
+    viewer: { async start() {}, async stop() {} },
+  }, { launch, loginTimeoutMs: 15000, loginPollMs: 20 });
+
+  t.after(async () => {
+    await browser.close();
+    await pool.end();
+    await admin.query('drop database ' + database);
+    await admin.end();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await browser.initialize();
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  const accountId = browser.current();
+
+  const ok = await browser.fetch({ jobId: 'ssr-ok', accountId });
+  assert.equal(ok.kind, 'success');
+  if (ok.kind !== 'success') return;
+  assert.deepEqual(ok.assignments.map((a) => a.externalId), ['501']);
+  assert.equal(ok.assignments[0]?.course, 'Curso SSR');
+  assert.deepEqual(ok.submittedExternalIds, ['502']);
+
+  expireDuringActivityFetch = true;
+  const expired = await browser.fetch({ jobId: 'ssr-expired', accountId });
+  assert.equal(expired.kind, 'session_expired');
+  assert.equal((await browser.status()).state, 'expired');
+});

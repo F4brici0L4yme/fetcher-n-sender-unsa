@@ -13,11 +13,12 @@ import { PersonalNotes } from '../../../core/application/notes';
 import { AUTO_SYNC_MONITOR, type AutoSyncMonitor } from '../../../core/application/ports/agent';
 import { PERSONAL_SESSION, type PersonalSession } from '../../../core/application/ports/browser-session';
 import {
-  BuscarTareas, CargarPdf, ConsultarTrabajo, ConsultarUltimaBusqueda, DescartarIntentoEntrega,
+  BorrarEntregaPortal, BuscarTareas, CargarPdf, ConsultarTrabajo, ConsultarUltimaBusqueda, DescartarIntentoEntrega,
   ListarTareas, MAX_PDF_BYTES, SolicitarEntrega, VerificarEntrega,
 } from '../../../core/application/tasks';
 import { compareAgendaItems } from '../../../core/domain/agenda';
 import { BrowserSessionError } from '../../../core/domain/browser-session';
+import { repairMultipartFilename } from '../../../core/domain/filename';
 import { ApplicationError, type TaskView } from '../../../core/domain/model';
 import { presentNote } from '../notes.presenter';
 import { assertCurrentAccount, currentAccount, type PanelAccount } from '../panel-account';
@@ -169,6 +170,7 @@ export class PanelController {
     @Optional() @Inject(AUTO_SYNC_MONITOR) private readonly autoSync?: AutoSyncMonitor,
     @Optional() private readonly verifyDelivery?: VerificarEntrega,
     @Optional() private readonly discardDelivery?: DescartarIntentoEntrega,
+    @Optional() private readonly removeSubmission?: BorrarEntregaPortal,
     @Optional() private readonly policy?: PoliticaAutomatizacion,
     @Optional() private readonly proposals?: ListarPropuestasAgente,
     @Optional() private readonly prepareAgent?: PrepararEntregaAgente,
@@ -183,6 +185,7 @@ export class PanelController {
     @Query('job', new ParseUUIDPipe({ optional: true })) jobId?: string,
     @Query('vista') vista?: string,
   ) {
+    this.autoSync?.touchActivity?.();
     response.setHeader('Cache-Control', 'no-store');
     if (vista === 'sesion') {
       response.redirect(302, '/sesion');
@@ -199,6 +202,7 @@ export class PanelController {
   @Header('Cache-Control', 'no-store')
   @Render('panel-session')
   async sessionPage() {
+    this.autoSync?.touchActivity?.();
     return this.buildSessionView();
   }
 
@@ -206,6 +210,7 @@ export class PanelController {
   @Header('Cache-Control', 'no-store')
   @Render('panel-agent')
   async agentPage(@Req() request: Request) {
+    this.autoSync?.touchActivity?.();
     return this.buildAgentView({}, request);
   }
 
@@ -235,6 +240,7 @@ export class PanelController {
 
   @Sse('eventos/tareas')
   changes() {
+    this.autoSync?.touchActivity?.();
     if (this.assisted) return this.assisted.watch();
     if (this.live) return this.live.watch();
     throw new NotFoundException();
@@ -466,8 +472,14 @@ export class PanelController {
   @Get('tareas/:taskId')
   @Header('Cache-Control', 'no-store')
   @Render('panel-task')
-  task(@Param('taskId', ParseUUIDPipe) taskId: string) {
-    return this.taskPage.view(taskId);
+  task(
+    @Param('taskId', ParseUUIDPipe) taskId: string,
+    @Query('borrada') borrada?: string,
+  ) {
+    this.autoSync?.touchActivity?.();
+    return this.taskPage.view(taskId, {
+      deliveryNotice: borrada === '1' ? 'Entrega borrada en DUTIC. La tarea volvió a Pendientes.' : undefined,
+    });
   }
 
   @Post('tareas/:taskId/pdf')
@@ -485,7 +497,7 @@ export class PanelController {
     try {
       if (!file) throw new ApplicationError('invalid_pdf', 'Selecciona un PDF.');
       await this.loadPdf.execute({
-        accountId, taskId, originalName: file.originalname, content: file.buffer,
+        accountId, taskId, originalName: repairMultipartFilename(file.originalname), content: file.buffer,
       });
     } catch (error) {
       if (!(error instanceof ApplicationError)) throw error;
@@ -567,6 +579,30 @@ export class PanelController {
     }
   }
 
+  @Post('tareas/:taskId/entrega/borrar')
+  async removePortalSubmission(
+    @Param('taskId', ParseUUIDPipe) taskId: string,
+    @Body() body: unknown,
+    @Res() response: Response,
+  ) {
+    if (this.assisted) throw new ConflictException('La captura asistida solo registra tareas.');
+    if (!this.removeSubmission) throw new NotFoundException('El borrado de entregas no está habilitado.');
+    const accountId = this.pinnedAccount(body);
+    try {
+      await this.removeSubmission.execute(accountId, taskId);
+      response.redirect(303, '/tareas/' + taskId + '?borrada=1');
+    } catch (error) {
+      if (error instanceof ApplicationError) {
+        if (error.code === 'not_found') throw new NotFoundException(error.message);
+        if (['unsupported_destination', 'delivery_active', 'removal_unavailable', 'removal_failed'].includes(error.code)) {
+          response.status(409).render('panel-task', await this.taskPage.view(taskId, { deliveryError: error.message }));
+          return;
+        }
+      }
+      throw error;
+    }
+  }
+
   @Get('trabajos/:jobId')
   async job(@Param('jobId', ParseUUIDPipe) jobId: string) {
     return presentJob(await this.readJob(jobId), this.demoMode);
@@ -597,8 +633,9 @@ export class PanelController {
     const session = presentSession(sessionStatus);
     const autoSync = presentAutoSync(this.autoSync?.status());
     const liveRevision = this.assisted ? null : (captureRevision ?? null);
+    const isCompletedTask = (t: TaskView) => t.delivery?.state === 'confirmed' || Boolean(t.portalSubmitted);
     const completedCount = noteList.filter((n) => n.status === 'completado').length
-      + tasks.filter((t) => t.delivery?.state === 'confirmed').length;
+      + tasks.filter(isCompletedTask).length;
     const portalUrl = resolveConfiguredPortalUrl();
 
     return {
@@ -619,7 +656,7 @@ export class PanelController {
         assistedMode: Boolean(this.assisted),
         liveActive: Boolean(this.assisted || this.live),
         counts: {
-          tasks: tasks.filter((t) => t.delivery?.state !== 'confirmed').length,
+          tasks: tasks.filter((t) => !isCompletedTask(t)).length,
           notes: noteList.filter((n) => n.status !== 'completado').length,
           completed: completedCount,
           proposals: proposalList.filter((p) => p.state === 'pending').length,
@@ -651,7 +688,7 @@ export class PanelController {
     const presentedProposals = proposalList.map(presentProposal);
     const pendingProposals = presentedProposals.filter((p) => p.isPending);
     const completedCount = noteList.filter((n) => n.status === 'completado').length
-      + tasks.filter((t) => t.delivery?.state === 'confirmed').length;
+      + presentedTasks.filter((t) => t.isConfirmed).length;
 
     return {
       accountId,
@@ -680,7 +717,7 @@ export class PanelController {
         assistedMode: Boolean(this.assisted),
         liveActive: Boolean(this.assisted || this.live),
         counts: {
-          tasks: tasks.filter((t) => t.delivery?.state !== 'confirmed').length,
+          tasks: presentedTasks.filter((t) => !t.isConfirmed).length,
           notes: noteList.filter((n) => n.status !== 'completado').length,
           completed: completedCount,
           proposals: pendingProposals.length,

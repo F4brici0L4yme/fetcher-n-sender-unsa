@@ -1,6 +1,7 @@
 import { chromium, type BrowserContext } from 'playwright';
 import type { Pool, PoolClient } from 'pg';
 import { setTimeout as sleep } from 'node:timers/promises';
+import type { RemovalOrder, RemovalResult } from '../../core/application/ports/academic';
 import type { PersonalSession } from '../../core/application/ports/browser-session';
 import type { ProofStore } from '../../core/application/ports/persistence';
 import type { BrowserSessionState, BrowserSessionStatus, BrowserViewerAccess } from '../../core/domain/browser-session';
@@ -13,7 +14,7 @@ import type { AulaVirtualDeliveryBrowser, DeliveryPageEditor, DeliveryPageObserv
 import { accountKey, normalizeIdentity } from './security';
 import { eraseProfile, protectedProfile, authorizedPdf } from './profiles';
 import { restorePortalCookies, savePortalCookies } from './cookies';
-import { captureAssignments, IdentityMismatch, MoodleDeliveryPage, secureContext, SessionExpired, verifyIdentity } from './moodle';
+import { captureAssignmentsDetailed, IdentityMismatch, MoodleDeliveryPage, secureContext, SessionExpired, verifyIdentity } from './moodle';
 import { sanitizeErrorDiagnostic } from '../../bootstrap/sanitize-error';
 
 export interface LoginViewer { start(): Promise<void>; stop(): Promise<void>; access?(): BrowserViewerAccess | null; }
@@ -46,6 +47,12 @@ export class PersonalBrowser implements PersonalSession {
   private context?: BrowserContext;
   private profile?: string;
   private login?: Promise<void>;
+  private readonly connectedListeners = new Set<(accountId: string) => void>();
+
+  onConnected(listener: (accountId: string) => void): () => void {
+    this.connectedListeners.add(listener);
+    return () => { this.connectedListeners.delete(listener); };
+  }
 
   constructor(private readonly pool: Pool, private readonly options: PersonalBrowserOptions, private readonly dependencies: BrowserDependencies = {}) {
     this.repository = new PostgresBrowserSessionRepository(pool);
@@ -153,6 +160,11 @@ export class PersonalBrowser implements PersonalSession {
       if (this.cancelled) result = 'disconnected';
       await this.setState(result).catch(() => { this.state = 'error'; });
       this.busy = false;
+      if (this.state === 'connected') {
+        for (const listener of this.connectedListeners) {
+          try { listener(this.active); } catch { /* Listener errors must not affect login completion. */ }
+        }
+      }
     }
   }
 
@@ -226,16 +238,16 @@ export class PersonalBrowser implements PersonalSession {
     this.busy = true;
     try {
       const context = await this.launch(true);
-      await secureContext(context, this.portal, true);
+      await secureContext(context, this.portal, true, { blockHeavyAssets: true });
       const page = context.pages()[0] ?? await context.newPage();
       const fetcher = new AulaVirtualFetcher({ accountId: this.active, portalUrl: this.portal, runner: {
         capture: async () => {
           try {
             await page.goto(this.portal, { waitUntil: 'domcontentloaded' });
             await verifyIdentity(page, this.portal, this.identity);
-            const assignments = await captureAssignments(page, this.portal);
+            const { assignments, submittedExternalIds } = await captureAssignmentsDetailed(page, this.portal);
             await verifyIdentity(page, this.portal, this.identity);
-            return { kind: 'success', observedAccountId: this.active, assignments };
+            return { kind: 'success', observedAccountId: this.active, assignments, submittedExternalIds };
           } catch (error) {
             if (!(error instanceof SessionExpired)) {
               console.error(`[personal-browser] capture failed: ${sanitizeErrorDiagnostic(error)}`);
@@ -255,6 +267,49 @@ export class PersonalBrowser implements PersonalSession {
 
   async submit(order: DeliveryOrder): Promise<DeliveryResult> { return this.deliver(order, false); }
   async verify(order: DeliveryOrder): Promise<DeliveryResult> { return this.deliver(order, true); }
+
+  async remove(order: RemovalOrder): Promise<RemovalResult> {
+    if (!this.ready || this.busy || this.state !== 'connected' || order.accountId !== this.active) {
+      return { state: 'failed', message: 'Conecta tu sesión de Aula Virtual antes de borrar la entrega.' };
+    }
+    this.busy = true;
+    try {
+      const context = await this.launch(true);
+      await secureContext(context, this.portal, false);
+      const open = async (target: DeliveryTarget) => {
+        const page = context.pages()[0] ?? await context.newPage();
+        const editor = new MoodleDeliveryPage(page, this.portal, this.identity, target, async () => undefined);
+        const track = async <T>(run: () => Promise<T>): Promise<T> => {
+          try { return await run(); } catch (error) {
+            console.error(`[personal-browser] remove operation failed: ${sanitizeErrorDiagnostic(error)}`);
+            await this.trackSessionFailure(error);
+            throw error;
+          }
+        };
+        const guarded: DeliveryPageEditor = {
+          inspect: () => track(() => editor.inspect()),
+          attachAndSave: (attachment) => track(() => editor.attachAndSave(attachment)),
+          submitForGrading: () => track(() => editor.submitForGrading()),
+          removeSubmission: () => track(() => editor.removeSubmission()),
+          hasMutated: () => editor.hasMutated(),
+          close: () => editor.close(),
+        };
+        return { kind: 'opened' as const, page: guarded };
+      };
+      const sender = new AulaVirtualSender({
+        portalUrl: this.portal,
+        accountId: this.active,
+        browser: { openForSubmission: open, openForVerification: open },
+      });
+      return await sender.remove(order);
+    } catch (error) {
+      console.error(`[personal-browser] remove failed: ${sanitizeErrorDiagnostic(error)}`);
+      return { state: 'failed', message: 'No se pudo borrar la entrega en DUTIC.' };
+    } finally {
+      await this.closeContext();
+      this.busy = false;
+    }
+  }
 
   private async deliver(order: DeliveryOrder, verification: boolean): Promise<DeliveryResult> {
     const denied: DeliveryResult = { state: verification ? 'needs_verification' : 'failed' };

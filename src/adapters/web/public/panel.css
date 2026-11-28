@@ -2417,3 +2417,21 @@ textarea {
     scroll-behavior: auto !important;
   }
 }
+
+.delivery-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.delivery-primary-actions .authorize-form,
+.delivery-primary-actions .remove-submission-form {
+  margin: 0;
+}
+
+.btn-danger-outline:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

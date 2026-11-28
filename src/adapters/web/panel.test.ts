@@ -181,6 +181,8 @@ test('panel MVC usa los casos de uso y respeta la autorización y los errores de
   assert.match(confirmedTaskHtml, /Este PDF ya está entregado/);
   assert.match(confirmedTaskHtml, /sha256: test/);
   assert.match(confirmedTaskHtml, /Progreso de entrega/);
+  assert.match(confirmedTaskHtml, /Autorizar y entregar/);
+  assert.match(confirmedTaskHtml, /action="\/tareas\/[^"]+\/entrega\/borrar"[\s\S]*?>Borrar entrega</);
   const completedArchive = await read('/?vista=completadas');
   assert.match(completedArchive, /Informe de prueba/);
   const agendaWithConfirmed = await read('/');

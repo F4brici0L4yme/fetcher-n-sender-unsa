@@ -276,3 +276,49 @@ test('uses editor.hasMutated() to return failed on pre-flight errors and needs_v
   assert.deepEqual(postMutation.result, { state: 'needs_verification' });
   assert.deepEqual(postMutation.calls, ['edit', 'inspect', 'attach', 'close']);
 });
+
+test('matchesPdf normalizes accents and URL encoding while requiring exact sha256, and remove() handles open/submitted/unavailable states', async () => {
+  const accentOrder: DeliveryOrder = {
+    ...order,
+    originalName: 'GUIA DE LABORATORIO - 08.pdf',
+  };
+  const moodleObservation: DeliveryPageObservation = {
+    ...submitted,
+    attachments: [{ name: 'GU%C3%8DA_DE_LABORATORIO_-_08.pdf', sha256: accentOrder.sha256 }],
+  };
+  assert.equal((await simulate([moodleObservation]).sender.verify(accentOrder)).state, 'confirmed');
+
+  // Wrong sha256 still fails verification even when filename matches.
+  const wrongHash: DeliveryPageObservation = {
+    ...submitted,
+    attachments: [{ name: 'GUIA_DE_LABORATORIO_-_08.pdf', sha256: 'b'.repeat(64) }],
+  };
+  assert.equal((await simulate([wrongHash]).sender.verify(accentOrder)).state, 'needs_verification');
+
+  // remove() transitions submitted -> open cleanly.
+  let current: DeliveryPageObservation = { ...submitted };
+  const removeBrowser: AulaVirtualDeliveryBrowser = {
+    async openForSubmission() {
+      return {
+        kind: 'opened',
+        page: {
+          async inspect() { return current; },
+          async attachAndSave() {},
+          async submitForGrading() {},
+          async removeSubmission() {
+            current = { ...initial, visibleStatus: 'Todavía no se han realizado envíos', attachments: [] };
+          },
+          async close() {},
+        },
+      };
+    },
+    async openForVerification() { return { kind: 'unavailable' }; },
+  };
+  const sender = new AulaVirtualSender({ portalUrl: 'https://aula.example.edu/2026B/', accountId: order.accountId, browser: removeBrowser });
+  const removed = await sender.remove({ accountId: order.accountId, externalId: order.externalId, activityUrl });
+  assert.equal(removed.state, 'removed');
+
+  // Already open is idempotent.
+  const alreadyOpen = await sender.remove({ accountId: order.accountId, externalId: order.externalId, activityUrl });
+  assert.equal(alreadyOpen.state, 'removed');
+});

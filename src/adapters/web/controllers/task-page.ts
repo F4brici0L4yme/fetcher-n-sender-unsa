@@ -26,7 +26,7 @@ export class TaskPage {
     @Optional() @Inject(AUTO_SYNC_MONITOR) private readonly autoSync?: AutoSyncMonitor,
   ) {}
 
-  async view(taskId: string, errors: { uploadError?: string; deliveryError?: string } = {}) {
+  async view(taskId: string, errors: { uploadError?: string; deliveryError?: string; deliveryNotice?: string } = {}) {
     const accountId = currentAccount(this.account);
     try {
       const liveRevision = this.assisted ? null : (await this.live?.currentRevision() ?? null);
@@ -39,8 +39,10 @@ export class TaskPage {
       ]);
       const session = presentSession(sessionStatus);
       const autoSync = presentAutoSync(this.autoSync?.status());
+      const isTaskCompleted = (t: { delivery: { state: string } | null; portalSubmitted?: boolean }) =>
+        t.delivery?.state === 'confirmed' || Boolean(t.portalSubmitted);
       const completedCount = (noteList ? noteList.filter((n) => n.status === 'completado').length : 0)
-        + (tasks ? tasks.filter((t) => t.delivery?.state === 'confirmed').length : 0);
+        + (tasks ? tasks.filter(isTaskCompleted).length : 0);
 
       return {
         accountId,
@@ -59,7 +61,7 @@ export class TaskPage {
           assistedMode: Boolean(this.assisted),
           liveActive: Boolean(this.live),
           counts: {
-            tasks: tasks ? tasks.filter((t) => t.delivery?.state !== 'confirmed').length : undefined,
+            tasks: tasks ? tasks.filter((t) => !isTaskCompleted(t)).length : undefined,
             notes: noteList ? noteList.filter((n) => n.status !== 'completado').length : undefined,
             completed: tasks || noteList ? completedCount : undefined,
             proposals: proposalList ? proposalList.filter((p) => p.state === 'pending').length : undefined,

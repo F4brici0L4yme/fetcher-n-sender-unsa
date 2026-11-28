@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
-import { AssignmentSender } from '../../core/application/ports/academic';
+import { AssignmentSender, RemovalOrder, RemovalResult } from '../../core/application/ports/academic';
+import { pdfFileNamesMatch } from '../../core/domain/filename';
 import { DeliveryEvidence, DeliveryOrder, DeliveryResult } from '../../core/domain/model';
 import {
   AulaVirtualDeliveryBrowser, DeliveryPageEditor, DeliveryPageObservation, DeliveryPageReader, DeliveryTarget,
@@ -91,6 +92,61 @@ export class AulaVirtualSender implements AssignmentSender {
     }
   }
 
+  async remove(order: RemovalOrder): Promise<RemovalResult> {
+    if (
+      order.accountId !== this.options.accountId
+      || !order.externalId.trim()
+      || !this.activityUrl(order.activityUrl)
+    ) {
+      return { state: 'failed', message: 'La actividad no pertenece a la cuenta o portal configurado.' };
+    }
+    const target: DeliveryTarget = {
+      jobId: 'remove-' + order.externalId,
+      accountId: order.accountId,
+      externalId: order.externalId,
+      activityUrl: order.activityUrl,
+    };
+    let page: DeliveryPageReader | undefined;
+    try {
+      const opened = await this.options.browser?.openForSubmission(target);
+      if (!opened || opened.kind !== 'opened') {
+        return { state: 'failed', message: 'No se pudo abrir la actividad en DUTIC.' };
+      }
+      const editor = opened.page;
+      page = editor;
+      const initial = await editor.inspect();
+      if (!this.matches(initial, target)) {
+        return { state: 'failed', message: 'La página abierta no coincide con la actividad esperada.' };
+      }
+      if (initial.state === 'open' && initial.attachments.length === 0) {
+        return { state: 'removed', visibleStatus: initial.visibleStatus };
+      }
+      if (typeof editor.removeSubmission !== 'function') {
+        return { state: 'not_allowed', message: 'El navegador no soporta borrar entregas.' };
+      }
+      await editor.removeSubmission();
+      const after = await editor.inspect();
+      if (!this.matches(after, target)) {
+        return { state: 'failed', message: 'No se pudo verificar el estado tras borrar la entrega.' };
+      }
+      if (after.state === 'open' && after.attachments.length === 0) {
+        return { state: 'removed', visibleStatus: after.visibleStatus };
+      }
+      return {
+        state: 'failed',
+        visibleStatus: after.visibleStatus,
+        message: 'DUTIC todavía muestra una entrega registrada.',
+      };
+    } catch (error) {
+      const message = error instanceof Error && /not available/i.test(error.message)
+        ? 'DUTIC no permite borrar esta entrega (plazo cerrado o restricción del curso).'
+        : 'No se pudo borrar la entrega en DUTIC.';
+      return { state: 'failed', message };
+    } finally {
+      await this.close(page);
+    }
+  }
+
   private target(order: DeliveryOrder): DeliveryTarget | null {
     if (order.accountId !== this.options.accountId || !order.jobId.trim() || !order.externalId.trim()
       || !this.activityUrl(order.activityUrl)) return null;
@@ -122,7 +178,8 @@ export class AulaVirtualSender implements AssignmentSender {
 
   private matchesPdf(observed: DeliveryPageObservation, order: DeliveryOrder, requireHash: boolean): boolean {
     const file = observed.attachments[0];
-    return observed.attachments.length === 1 && file?.name === order.originalName
+    if (!file || observed.attachments.length !== 1) return false;
+    return pdfFileNamesMatch(file.name, order.originalName)
       && (file.sha256 === order.sha256 || (!requireHash && file.sha256 === undefined));
   }
 

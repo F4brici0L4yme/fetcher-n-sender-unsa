@@ -60,9 +60,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig 
   const rawAutoSync = env.AULA_AUTO_SYNC_INTERVAL_SECONDS?.trim();
   const autoSyncIntervalSeconds = rawAutoSync !== undefined && rawAutoSync !== ''
     ? Number(rawAutoSync)
-    : (personalBrowser ? 180 : 0);
-  if (!Number.isInteger(autoSyncIntervalSeconds) || (autoSyncIntervalSeconds !== 0 && (autoSyncIntervalSeconds < 30 || autoSyncIntervalSeconds > 86400))) {
-    throw new Error('AULA_AUTO_SYNC_INTERVAL_SECONDS debe ser 0 o un entero entre 30 y 86400.');
+    : (personalBrowser ? 45 : 0);
+  if (!Number.isInteger(autoSyncIntervalSeconds) || (autoSyncIntervalSeconds !== 0 && (autoSyncIntervalSeconds < 20 || autoSyncIntervalSeconds > 86400))) {
+    throw new Error('AULA_AUTO_SYNC_INTERVAL_SECONDS debe ser 0 o un entero entre 20 y 86400.');
   }
   return {
     databaseUrl: env.DATABASE_URL, uploadDir: env.UPLOAD_DIR,

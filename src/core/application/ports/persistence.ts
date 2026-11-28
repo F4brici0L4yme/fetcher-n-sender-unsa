@@ -14,6 +14,7 @@ export interface JobRepository {
   authorizeDelivery(accountId: string, taskId: string, pdfId: string): Promise<string>;
   requestVerification(accountId: string, jobId: string): Promise<void>;
   discardDelivery(accountId: string, taskId: string, jobId: string): Promise<{ proofStorageKey: string | null }>;
+  clearTaskSubmission(accountId: string, taskId: string): Promise<{ proofStorageKeys: string[] }>;
   find(accountId: string, jobId: string): Promise<JobView | null>;
 }
 
@@ -59,7 +60,11 @@ export interface WorkerRepository {
 export interface WorkerSession {
   recoverInterrupted(): Promise<void>;
   claimNext(): Promise<ClaimedWork | null>;
-  completeSearch(jobId: string, assignments: CapturedAssignment[]): Promise<void>;
+  completeSearch(
+    jobId: string,
+    assignments: CapturedAssignment[],
+    submittedExternalIds?: string[],
+  ): Promise<{ discardedProofKeys: string[] } | void>;
   failSearch(jobId: string, summary: string): Promise<void>;
   settleDelivery(
     jobId: string, expected: 'running' | 'needs_verification',

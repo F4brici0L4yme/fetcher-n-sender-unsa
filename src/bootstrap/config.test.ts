@@ -57,7 +57,7 @@ test('personal browser preserves custom LOGIN_VIEWER_PORT for host URL while con
     LOGIN_VIEWER_PORT: '6081',
   });
   assert.equal(cfg.personalBrowser?.viewerPort, 6081);
-  assert.equal(cfg.autoSyncIntervalSeconds, 180);
+  assert.equal(cfg.autoSyncIntervalSeconds, 45);
 });
 
 test('readConfig validates AULA_AUTO_SYNC_INTERVAL_SECONDS bounds and allows disabling with 0', () => {

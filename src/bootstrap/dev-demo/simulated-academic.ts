@@ -42,6 +42,12 @@ export function createSimulatedAcademic(accountId: string) {
                 portalReference: target.jobId,
               };
             },
+            async removeSubmission() {
+              observation = {
+                ...observation, state: 'open', visibleStatus: 'Todavía no se han realizado envíos',
+                attachments: [], portalReference: undefined,
+              };
+            },
             async close() {},
           },
         };

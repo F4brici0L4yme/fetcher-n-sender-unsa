@@ -271,6 +271,11 @@ export function presentTask(task: TaskView, demoMode: boolean) {
     ? (isDateOnly(task.deadline) ? dateFormatter : instantFormatter).format(new Date(task.deadline))
     : 'Sin fecha';
 
+  const isCompleted = task.delivery?.state === 'confirmed' || Boolean(task.portalSubmitted);
+  const canRemoveSubmission = task.destination === 'aula_virtual'
+    && !(task.delivery?.state === 'authorized' || task.delivery?.state === 'running')
+    && (task.delivery?.state === 'confirmed' || Boolean(task.portalSubmitted) || task.delivery?.state === 'needs_verification');
+
   let deliverDisabledReason: string | undefined;
   if (task.delivery?.state === 'needs_verification') {
     deliverDisabledReason = 'El resultado está por verificar. Verifica en DUTIC o elimina este intento para volver a intentar.';
@@ -280,6 +285,8 @@ export function presentTask(task: TaskView, demoMode: boolean) {
     deliverDisabledReason = task.destination === 'other'
       ? 'Esta tarea indica un canal de entrega externo.'
       : 'Aún no se ha confirmado el canal de entrega.';
+  } else if (!task.delivery && task.portalSubmitted) {
+    deliverDisabledReason = 'Esta tarea ya figura entregada en DUTIC. Usa Borrar entrega si deseas reemplazarla.';
   } else if (!task.currentPdf) {
     deliverDisabledReason = 'Carga un PDF para habilitar la entrega.';
   } else if (task.delivery?.pdfId === task.currentPdf.pdfId) {
@@ -290,8 +297,12 @@ export function presentTask(task: TaskView, demoMode: boolean) {
   const url = URL.parse(task.activityUrl);
   const destinationUrl = url?.protocol === 'https:' && !url.username && !url.password ? url.href : undefined;
   const delivery = presentJob(task.delivery, demoMode);
-  const statusLabel = delivery ? delivery.label : (task.currentPdf ? 'PDF listo' : 'PDF pendiente');
-  const statusTone: BadgeTone = delivery ? delivery.tone : (task.currentPdf ? 'info' : 'neutral');
+  const statusLabel = delivery
+    ? delivery.label
+    : (task.portalSubmitted ? 'Entregada en DUTIC' : (task.currentPdf ? 'PDF listo' : 'PDF pendiente'));
+  const statusTone: BadgeTone = delivery
+    ? delivery.tone
+    : (task.portalSubmitted ? 'success' : (task.currentPdf ? 'info' : 'neutral'));
 
   return {
     ...task,
@@ -303,9 +314,11 @@ export function presentTask(task: TaskView, demoMode: boolean) {
     shortSha256: formatShortSha256(task.currentPdf?.sha256),
     statusLabel,
     statusTone,
-    isConfirmed: task.delivery?.state === 'confirmed',
+    isConfirmed: isCompleted,
+    portalSubmitted: Boolean(task.portalSubmitted),
     canVerify: task.delivery?.state === 'needs_verification',
     canDiscardDelivery: task.delivery?.state === 'failed' || task.delivery?.state === 'needs_verification',
+    canRemoveSubmission,
     proofUrl: delivery?.proofUrl ?? null,
     proofDownloadUrl: delivery?.proofDownloadUrl ?? null,
     capturedAtLabel: delivery?.capturedAtLabel ?? null,

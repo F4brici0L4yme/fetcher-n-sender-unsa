@@ -447,6 +447,15 @@ test('integración del piloto con PostgreSQL y PDF en disco', async (suite) => {
       const confirmation = await waitFor(href, 'Entrega simulada confirmada');
       assert.match(confirmation, /Archivo observado: <strong>demo\.pdf<\/strong>/);
       assert.match(confirmation, /Este PDF ya está entregado/);
+      assert.match(confirmation, /action="[^"]+\/entrega\/borrar"/);
+
+      // Removing the submission via "Borrar entrega" clears the delivery and moves the task back to Pendientes.
+      const removeLocation = await post(href + '/entrega/borrar');
+      assert.equal(removeLocation, href + '?borrada=1');
+      const afterRemove = await waitFor(href + '?borrada=1', 'Entrega borrada en DUTIC');
+      assert.doesNotMatch(afterRemove, /Este PDF ya está entregado/);
+      const indexAfterRemove = await waitFor('/', 'Práctica de prueba');
+      assert.match(indexAfterRemove, /PDF listo/);
     } finally {
       await app.close();
     }

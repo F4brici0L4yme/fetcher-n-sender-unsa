@@ -15,6 +15,7 @@ import {
   BuscarTareas, ConsultarTrabajo, DescartarIntentoEntrega, ListarTareas, MAX_PDF_BYTES,
 } from '../../../core/application/tasks';
 import { matchTasksForCommand } from '../../../core/domain/command-matcher';
+import { repairMultipartFilename } from '../../../core/domain/filename';
 import { ApplicationError } from '../../../core/domain/model';
 import { NoteValidationError } from '../../../core/domain/personal-note';
 import { currentAccount, type PanelAccount } from '../panel-account';
@@ -152,7 +153,7 @@ export class AgentApiController {
         accountId,
         instruction,
         taskId: rawTaskId || undefined,
-        originalName: file.originalname,
+        originalName: repairMultipartFilename(file.originalname),
         content: file.buffer,
         source,
         allowDirectExecution,

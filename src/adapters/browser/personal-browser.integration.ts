@@ -1476,3 +1476,509 @@ test('file-picker upload POST followed by wait failure settles to needs_verifica
   assert.equal(uploadPostHits, 1, 'Expected file-picker upload POST to reach the portal');
   assert.equal(result.state, 'needs_verification', 'Post-upload failure must settle to needs_verification, not failed');
 });
+
+test('Moodle 4.x filepicker async repository_ajax list form-rerender race still uploads and confirms cleanly', async (t) => {
+  assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
+  const url = new URL(process.env.DATABASE_URL);
+  const database = 'browser_test_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({ connectionString: url.href });
+  await admin.query('create database ' + database);
+  url.pathname = '/' + database;
+  const pool = new Pool({ connectionString: url.href });
+  await migrate(drizzle(pool), { migrationsFolder: 'src/adapters/persistence/migrations' });
+  const root = await mkdtemp(join(tmpdir(), 'personal-fp-race-'));
+  let submitted = false;
+  let uploadedFileName = '';
+  let uploadedPdfBytes = Buffer.alloc(0);
+  let repoListCalls = 0;
+  let uploadCalls = 0;
+
+  const launch = async (profileDir: string, headless: boolean): Promise<BrowserContext> => {
+    const context = await chromium.launchPersistentContext(profileDir, {
+      headless: true,
+      chromiumSandbox: true,
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    });
+    if (!headless) await context.addCookies([{ name: 'MoodleSession', value: 'synthetic-session', url: portal }]);
+    await context.route('**/*', async (route) => {
+      const req = route.request();
+      const u = new URL(req.url());
+      if (u.origin !== new URL(portal).origin) return route.abort();
+      if (!(await req.headerValue('cookie'))?.includes('MoodleSession=synthetic-session')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<form id="login"><input name="username"></form>' });
+      }
+      if (u.pathname.endsWith('/repository/repository_ajax.php') && u.searchParams.get('action') === 'list') {
+        repoListCalls += 1;
+        // Simulate real Moodle 4.x network latency before returning repo upload metadata.
+        await sleep(300);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({ nologin: true, upload: { label: 'Adjunto', id: 'repo-form' }, repo_id: 5 }),
+        });
+        return;
+      }
+      if (u.pathname.endsWith('/repository/repository_ajax.php') && u.searchParams.get('action') === 'upload') {
+        uploadCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({ id: 987654, file: uploadedFileName || 'Articulo.pdf' }),
+        });
+        return;
+      }
+      if (u.pathname.endsWith('/pluginfile.php/77/assignsubmission_file/submission_files/1/Articulo.pdf')) {
+        await route.fulfill({ status: 200, contentType: 'application/pdf', body: uploadedPdfBytes });
+        return;
+      }
+      if (u.pathname.endsWith('/mod/assign/view.php') && req.method() === 'POST') {
+        submitted = true;
+        await route.fulfill({ status: 303, headers: { location: `${portal}mod/assign/view.php?id=303` } });
+        return;
+      }
+      let body = '';
+      if (u.pathname.endsWith('/user/profile.php')) {
+        body = `<div class="userprofile"><dl><dt>Dirección de correo</dt><dd><a href="mailto:${email}">${email}</a></dd></dl></div>`;
+      } else if (u.pathname.endsWith('/mod/assign/view.php') && u.searchParams.get('id') === '303') {
+        if (u.searchParams.get('action') === 'editsubmission') {
+          body = `
+            <main>
+              <h1>Threads en Java</h1>
+              <form method="post" action="${portal}mod/assign/view.php?id=303">
+                <div class="filemanager w-100 fm-loaded fm-updating">
+                  <div class="fp-btn-add"><a href="#" id="open-fp">Agregar...</a></div>
+                  <div class="fp-content"></div>
+                </div>
+                <div id="picker-host"></div>
+                <button type="submit">Guardar cambios</button>
+              </form>
+              <script>
+                setTimeout(() => {
+                  const fm = document.querySelector('.filemanager');
+                  fm.classList.remove('fm-updating');
+                  fm.classList.add('fm-nofiles');
+                }, 120);
+                function renderUploadForm(container) {
+                  container.innerHTML =
+                    '<div class="moodle-dialogue filepicker moodle-dialogue-focused">' +
+                      '<div class="fp-repo-area"><div class="fp-repo active">Subir un archivo</div></div>' +
+                      '<div class="fp-upload-form">' +
+                        '<input type="file" name="repo_upload_file" />' +
+                        '<input type="text" name="title" />' +
+                        '<button type="button" class="fp-upload-btn">Subir este archivo</button>' +
+                      '</div>' +
+                    '</div>';
+                  container.querySelector('.fp-upload-btn').addEventListener('click', async () => {
+                    const input = container.querySelector('input[type="file"]');
+                    const title = container.querySelector('input[name="title"]');
+                    if (!input || !input.files || input.files.length === 0) {
+                      container.querySelector('.filepicker').classList.remove('moodle-dialogue-focused');
+                      const err = document.createElement('div');
+                      err.className = 'moodle-dialogue moodle-dialogue-focused';
+                      err.innerHTML = '<div>Error No se han adjuntado archivos</div><button type="button" class="fp-msg-butok">OK</button>';
+                      err.querySelector('.fp-msg-butok').addEventListener('click', () => {
+                        err.remove();
+                        container.querySelector('.filepicker').classList.add('moodle-dialogue-focused');
+                      });
+                      container.appendChild(err);
+                      return;
+                    }
+                    const name = (title && title.value) || input.files[0].name;
+                    await fetch('${portal}repository/repository_ajax.php?action=upload', { method: 'POST', body: name });
+                    const fp = container.querySelector('.filepicker');
+                    if (fp) fp.remove();
+                    const fm = document.querySelector('.filemanager');
+                    fm.classList.remove('fm-nofiles');
+                    fm.querySelector('.fp-content').innerHTML = '<div class="fp-file"><span>' + name + '</span></div>';
+                  });
+                }
+                document.getElementById('open-fp').addEventListener('click', (event) => {
+                  event.preventDefault();
+                  const host = document.getElementById('picker-host');
+                  // Render skeleton immediately (reproducing Moodle 4.x cached upload repo),
+                  // then wipe & re-render the form when repository_ajax.php?action=list resolves.
+                  renderUploadForm(host);
+                  fetch('${portal}repository/repository_ajax.php?action=list', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                    body: 'repo_id=5',
+                  })
+                    .then(() => renderUploadForm(host));
+                });
+              </script>
+            </main>`;
+        } else {
+          body = `
+            <main>
+              <h1>Threads en Java</h1>
+              <div class="submissionstatustable">
+                <table>
+                  <tr><th>Estado de la entrega</th><td>${submitted ? 'Enviado para calificar' : 'Todavía no se han realizado envíos'}</td></tr>
+                  <tr><th>Archivos enviados</th><td>${submitted ? `<a href="${portal}pluginfile.php/77/assignsubmission_file/submission_files/1/Articulo.pdf">Articulo.pdf</a>` : ''}</td></tr>
+                </table>
+              </div>
+              ${submitted ? '' : '<a href="?id=303&action=editsubmission">Agregar entrega</a>'}
+            </main>`;
+        }
+      } else {
+        body = `<a href="${portal}mod/assign/view.php?id=303">Threads en Java</a>`;
+      }
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div>${body}</body>`,
+      });
+    });
+    return context;
+  };
+
+  const browser = new PersonalBrowser(pool, {
+    portalUrl: portal,
+    profileDir: join(root, 'profiles'),
+    accountNamespace: 'personal-fp-race',
+    initialAccountId: 'initial',
+    viewer: { async start() {}, async stop() {} },
+  }, { launch, loginTimeoutMs: 15000, loginPollMs: 20 });
+
+  t.after(async () => {
+    await browser.close();
+    await pool.end();
+    await admin.query('drop database ' + database);
+    await admin.end();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await browser.initialize();
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  assert.equal((await browser.status()).state, 'connected');
+
+  const pdfPath = join(root, 'Articulo.pdf');
+  uploadedPdfBytes = Buffer.from('%PDF-1.5 race test payload for moodle filepicker');
+  uploadedFileName = 'Articulo.pdf';
+  await writeFile(pdfPath, uploadedPdfBytes, { mode: 0o600 });
+
+  const result = await browser.submit({
+    accountId: browser.current(),
+    jobId: 'fp-race-303',
+    externalId: '303',
+    activityUrl: `${portal}mod/assign/view.php?id=303`,
+    pdfId: 'pdf-303',
+    localFilePath: pdfPath,
+    originalName: 'Articulo.pdf',
+    sha256: createHash('sha256').update(uploadedPdfBytes).digest('hex'),
+  });
+
+  assert.equal(repoListCalls, 1, 'Expected repository_ajax.php?action=list to have been called');
+  assert.equal(uploadCalls, 1, 'Expected repository_ajax.php?action=upload to succeed once');
+  assert.equal(result.state, 'confirmed', 'Delivery must confirm cleanly despite async filepicker form re-render');
+  assert.equal(result.evidence?.fileName, 'Articulo.pdf');
+});
+
+test('Moodle 4.x show_recent_repository() race, private-repo switch, and read-only action=list mutation guard', async (t) => {
+  assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
+  const url = new URL(process.env.DATABASE_URL);
+  const database = 'browser_test_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({ connectionString: url.href });
+  await admin.query('create database ' + database);
+  url.pathname = '/' + database;
+  const pool = new Pool({ connectionString: url.href });
+  await migrate(drizzle(pool), { migrationsFolder: 'src/adapters/persistence/migrations' });
+  const root = await mkdtemp(join(tmpdir(), 'personal-fp-recent-repo-'));
+
+  let listRequestCount = 0;
+  let privateListCount = 0;
+  let uploadListCount = 0;
+  let draftListCount = 0;
+  let uploadRequestCount = 0;
+  const submittedIds = new Set<string>();
+  const uploadedNames = new Map<string, string>();
+  const pdfBytes = Buffer.from('%PDF-1.5 dutic recentrepository race regression test');
+
+  const launch = async (profileDir: string, headless: boolean): Promise<BrowserContext> => {
+    const context = await chromium.launchPersistentContext(profileDir, {
+      headless: true,
+      chromiumSandbox: true,
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    });
+    if (!headless) await context.addCookies([{ name: 'MoodleSession', value: 'synthetic-session', url: portal }]);
+    await context.route('**/*', async (route) => {
+      const req = route.request();
+      const u = new URL(req.url());
+      if (u.origin !== new URL(portal).origin) return route.abort();
+      if (!(await req.headerValue('cookie'))?.includes('MoodleSession=synthetic-session')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<form id="login"><input name="username"></form>' });
+      }
+      if (u.pathname.endsWith('/repository/draftfiles_ajax.php') && u.searchParams.get('action') === 'list') {
+        draftListCount += 1;
+        return route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ list: [] }) });
+      }
+      if (u.pathname.endsWith('/repository/repository_ajax.php') && u.searchParams.get('action') === 'list') {
+        const repoKind = u.searchParams.get('repo') ?? 'upload';
+        listRequestCount += 1;
+        if (repoKind === 'private') privateListCount += 1;
+        else uploadListCount += 1;
+        await sleep(repoKind === 'private' ? 80 : 120);
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({ repo: repoKind, nologin: true }),
+        });
+      }
+      if (u.pathname.endsWith('/repository/repository_ajax.php') && u.searchParams.get('action') === 'upload') {
+        uploadRequestCount += 1;
+        const id = u.searchParams.get('assignid') ?? '401';
+        const name = (req.postData() ?? '').trim() || 'Entrega.pdf';
+        uploadedNames.set(id, name);
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify({ id: 555, file: name }),
+        });
+      }
+      if (u.pathname.endsWith('/mod/assign/view.php') && req.method() === 'POST') {
+        const id = u.searchParams.get('id') ?? '';
+        submittedIds.add(id);
+        return route.fulfill({ status: 303, headers: { location: `${portal}mod/assign/view.php?id=${id}` } });
+      }
+
+      let body = '';
+      if (u.pathname.endsWith('/user/profile.php')) {
+        body = `<div class="userprofile"><dl><dt>Dirección de correo</dt><dd><a href="mailto:${email}">${email}</a></dd></dl></div>`;
+      } else if (u.pathname.endsWith('/mod/assign/view.php')) {
+        const id = u.searchParams.get('id') ?? '';
+        const action = u.searchParams.get('action');
+        if (action === 'editsubmission') {
+          const initialRepo = id === '402' ? 'private' : 'upload';
+          const ambiguousUpload = ['403', '404', '405'].includes(id);
+          const listPayloadMode = id === '404' ? 'encoded-delete' : id === '405' ? 'multipart' : 'normal';
+          body = `
+            <main id="region-main">
+              <h1>Tarea ${id}</h1>
+              <form method="post" action="${portal}mod/assign/view.php?id=${id}">
+                <div class="filemanager w-100 fm-loaded">
+                  <div class="fp-btn-add"><a href="#" id="open-fp">Agregar...</a></div>
+                  <div class="fp-content"></div>
+                </div>
+                <div id="picker-host"></div>
+                <button type="submit">Guardar cambios</button>
+              </form>
+              <script>
+                void fetch(${JSON.stringify(`${portal}repository/draftfiles_ajax.php?action=list`)}, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                  body: 'action=list&itemid=123',
+                });
+
+                function mountUploadForm(contentEl) {
+                  contentEl.innerHTML = ${ambiguousUpload}
+                    ? '<div class="fp-upload-form"><input type="file" name="repo_upload_file"><input type="file" name="repo_upload_file_dup"><button type="button" class="fp-upload-btn">Subir este archivo</button></div>'
+                    : '<div class="fp-upload-form"><input type="file" name="repo_upload_file"><input type="text" name="title"><button type="button" class="fp-upload-btn">Subir este archivo</button></div>';
+                  const btn = contentEl.querySelector('.fp-upload-btn');
+                  if (!btn) return;
+                  btn.addEventListener('click', async () => {
+                    const input = contentEl.querySelector('input[type="file"]');
+                    const title = contentEl.querySelector('input[name="title"]');
+                    if (!input || !input.files || input.files.length === 0) {
+                      const err = document.createElement('div');
+                      err.className = 'moodle-dialogue moodle-dialogue-focused';
+                      err.innerHTML = '<div class="fp-msg fp-msg-error"><p class="fp-msg-text">No se han adjuntado archivos</p></div>';
+                      document.getElementById('picker-host').appendChild(err);
+                      return;
+                    }
+                    const name = (title && title.value) || input.files[0].name;
+                    await fetch(${JSON.stringify(`${portal}repository/repository_ajax.php?action=upload&assignid=${id}`)}, {
+                      method: 'POST',
+                      body: name,
+                    });
+                    document.getElementById('picker-host').innerHTML = '';
+                    document.querySelector('.filemanager .fp-content').innerHTML = '<div class="fp-file"><span>' + name + '</span></div>';
+                  });
+                }
+
+                function loadRepo(contentEl, repoKind) {
+                  contentEl.innerHTML = '<div class="fp-content-loading">Cargando...</div>';
+                  const mode = ${JSON.stringify(listPayloadMode)};
+                  let fetchInit;
+                  if (mode === 'encoded-delete') {
+                    fetchInit = {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                      body: '%61ction=delete&repo_id=5',
+                    };
+                  } else if (mode === 'multipart') {
+                    const fd = new FormData();
+                    fd.append('action', 'list');
+                    fd.append('repo_id', '5');
+                    fetchInit = { method: 'POST', body: fd };
+                  } else {
+                    fetchInit = {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                      body: 'action=list&repo_id=' + (repoKind === 'private' ? '3' : '5'),
+                    };
+                  }
+                  fetch(${JSON.stringify(`${portal}repository/repository_ajax.php?action=list&repo=`)} + repoKind, fetchInit).then(() => {
+                    if (repoKind === 'private') {
+                      contentEl.innerHTML = '<div class="fp-private-list"><p>Sin archivos privados</p></div>';
+                    } else {
+                      // Real Moodle content.setContent(template): wipes any previous upload form and mounts a fresh empty one.
+                      mountUploadForm(contentEl);
+                    }
+                  });
+                }
+
+                document.getElementById('open-fp').addEventListener('click', (event) => {
+                  event.preventDefault();
+                  const host = document.getElementById('picker-host');
+                  const initialRepo = ${JSON.stringify(initialRepo)};
+                  host.innerHTML =
+                    '<div class="moodle-dialogue filepicker moodle-dialogue-focused">' +
+                      '<div class="fp-repo-area">' +
+                        '<div class="fp-repo' + (initialRepo === 'private' ? ' active' : '') + '" id="repo-private"><a href="#">Archivos privados</a></div>' +
+                        '<div class="fp-repo' + (initialRepo === 'upload' ? ' active' : '') + '" id="repo-upload"><a href="#">Subir un archivo</a></div>' +
+                      '</div>' +
+                      '<div class="fp-content"></div>' +
+                    '</div>';
+                  const contentEl = host.querySelector('.fp-content');
+                  host.querySelector('#repo-upload').addEventListener('click', (e) => {
+                    e.preventDefault();
+                    host.querySelectorAll('.fp-repo').forEach((n) => n.classList.remove('active'));
+                    host.querySelector('#repo-upload').classList.add('active');
+                    loadRepo(contentEl, 'upload');
+                  });
+                  // Auto-trigger Moodle show_recent_repository() immediately on modal open.
+                  loadRepo(contentEl, initialRepo);
+                });
+              </script>
+            </main>`;
+        } else {
+          const isSubmitted = submittedIds.has(id);
+          const fileName = uploadedNames.get(id) ?? '';
+          body = `
+            <main id="region-main">
+              <h1>Tarea ${id}</h1>
+              <div class="submissionstatustable">
+                <table>
+                  <tr><th>Estado de la entrega</th><td>${isSubmitted ? 'Enviado para calificar' : 'Todavía no se han realizado envíos'}</td></tr>
+                  <tr><th>Archivos enviados</th><td>${isSubmitted && fileName ? `<div class="fileuploadsubmission"><a href="${portal}pluginfile.php/${id}/assignsubmission_file/submission_files/1/${fileName}">${fileName}</a></div>` : ''}</td></tr>
+                </table>
+              </div>
+              ${isSubmitted ? '' : `<a href="?id=${id}&action=editsubmission">Agregar entrega</a>`}
+            </main>`;
+        }
+      } else {
+        body = `<a href="${portal}mod/assign/view.php?id=401">Tarea 401</a>`;
+      }
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div>${body}</body>`,
+      });
+    });
+    return context;
+  };
+
+  const browser = new PersonalBrowser(pool, {
+    portalUrl: portal,
+    profileDir: join(root, 'profiles'),
+    accountNamespace: 'personal-fp-recent-repo',
+    initialAccountId: 'initial',
+    viewer: { async start() {}, async stop() {} },
+  }, { launch, loginTimeoutMs: 15000, loginPollMs: 20 });
+
+  t.after(async () => {
+    await browser.close();
+    await pool.end();
+    await admin.query('drop database ' + database);
+    await admin.end();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await browser.initialize();
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  assert.equal((await browser.status()).state, 'connected');
+  const accountId = browser.current();
+
+  const pdfPath = join(root, 'Entrega.pdf');
+  await writeFile(pdfPath, pdfBytes, { mode: 0o600 });
+  const sha256 = createHash('sha256').update(pdfBytes).digest('hex');
+
+  // 1. Live UNSA DUTIC race: recentrepository = "Subir un archivo" auto-fires action=list (120ms);
+  //    must NOT click "Subir un archivo" a second time, so listRequestCount === 1 and delivery confirms.
+  const recentUploadResult = await browser.submit({
+    accountId,
+    jobId: 'recent-upload-401',
+    externalId: '401',
+    activityUrl: `${portal}mod/assign/view.php?id=401`,
+    pdfId: 'pdf-401',
+    localFilePath: pdfPath,
+    originalName: 'Entrega401.pdf',
+    sha256,
+  });
+  assert.equal(recentUploadResult.state, 'confirmed');
+  assert.equal(listRequestCount, 1, 'Expected exactly one repository_ajax.php?action=list when upload repo is already active');
+  assert.equal(uploadRequestCount, 1, 'Expected exactly one upload POST');
+
+  // 2. Non-upload recentrepository = "Archivos privados": waits for initial private list,
+  //    clicks "Subir un archivo" ONCE, uploads cleanly, and confirms.
+  listRequestCount = 0;
+  privateListCount = 0;
+  uploadListCount = 0;
+  uploadRequestCount = 0;
+  const recentPrivateResult = await browser.submit({
+    accountId,
+    jobId: 'recent-private-402',
+    externalId: '402',
+    activityUrl: `${portal}mod/assign/view.php?id=402`,
+    pdfId: 'pdf-402',
+    localFilePath: pdfPath,
+    originalName: 'Entrega402.pdf',
+    sha256,
+  });
+  assert.equal(recentPrivateResult.state, 'confirmed');
+  assert.equal(privateListCount, 1, 'Expected initial private-repo action=list');
+  assert.equal(uploadListCount, 1, 'Expected exactly one upload-repo action=list after clicking Subir un archivo');
+  assert.equal(uploadRequestCount, 1, 'Expected exactly one upload POST');
+
+  // 3. Read-only draftfiles_ajax.php?action=list and repository_ajax.php?action=list must NOT
+  //    mark the page as mutated when a pre-upload guard fails before pickerUpload.click().
+  draftListCount = 0;
+  uploadListCount = 0;
+  uploadRequestCount = 0;
+  const preFlightFailResult = await browser.submit({
+    accountId,
+    jobId: 'preflight-list-403',
+    externalId: '403',
+    activityUrl: `${portal}mod/assign/view.php?id=403`,
+    pdfId: 'pdf-403',
+    localFilePath: pdfPath,
+    originalName: 'Entrega403.pdf',
+    sha256,
+  });
+  assert.ok(draftListCount >= 1, 'Expected read-only draftfiles_ajax.php?action=list POST to fire');
+  assert.equal(uploadListCount, 1, 'Expected read-only repository_ajax.php?action=list POST to fire');
+  assert.equal(uploadRequestCount, 0, 'Expected zero upload POSTs on ambiguous input pre-flight failure');
+  assert.equal(preFlightFailResult.state, 'failed', 'Read-only action=list POSTs must not flip hasMutated() to true');
+
+  // 4. Negative checks: URL-encoded %61ction=delete override or multipart/form-data on action=list
+  //    MUST be treated as mutating (hasMutated() === true -> needs_verification).
+  for (const [id, label] of [['404', 'percent-encoded action override'], ['405', 'multipart/form-data payload']] as const) {
+    uploadListCount = 0;
+    const smuggledResult = await browser.submit({
+      accountId,
+      jobId: `smuggled-list-${id}`,
+      externalId: id,
+      activityUrl: `${portal}mod/assign/view.php?id=${id}`,
+      pdfId: `pdf-${id}`,
+      localFilePath: pdfPath,
+      originalName: `Entrega${id}.pdf`,
+      sha256,
+    });
+    assert.equal(uploadListCount, 1, `Expected smuggled action=list (${label}) POST to fire`);
+    assert.equal(
+      smuggledResult.state,
+      'needs_verification',
+      `Smuggled action=list (${label}) must mark the page as mutated`,
+    );
+  }
+});

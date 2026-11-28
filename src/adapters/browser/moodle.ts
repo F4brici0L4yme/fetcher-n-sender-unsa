@@ -783,21 +783,50 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
     edit.searchParams.set('action', 'editsubmission');
     await this.page.goto(edit.href, { waitUntil: 'domcontentloaded' });
     await requirePortalPage(this.page, this.portal);
+
+    const pendingRepoLists = new Set<Request>();
     const onRequest = (req: Request) => {
-      if (!['GET', 'HEAD'].includes(req.method())) this.mutated = true;
+      if (isReadOnlyRepoListRequest(req, this.portal)) pendingRepoLists.add(req);
+      if (!isReadOnlyMoodleRequest(req, this.portal)) this.mutated = true;
+    };
+    const onRequestDone = (req: Request) => {
+      pendingRepoLists.delete(req);
     };
     this.page.on('request', onRequest);
+    this.page.on('requestfinished', onRequestDone);
+    this.page.on('requestfailed', onRequestDone);
     try {
       const fileManager = this.page.locator('.filemanager:not(.fp-select)');
       const hasFileManager = (await fileManager.count()) > 0;
       if (hasFileManager) {
-        await this.page.locator('.filemanager:not(.fp-select):not(.fm-loading)').first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => undefined);
+        await this.page.locator('.filemanager:not(.fp-select):not(.fm-loading):not(.fm-updating)').first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => undefined);
       }
-      const existing = fileManager.locator('.fp-file:not(.fp-folder)');
-      if (await existing.count() > 0) throw new Error('Existing draft must not be replaced');
+      const uploadedEntry = fileManager.locator('.fp-file:not(.fp-folder), .fp-tableview .fp-filename-icon, .fp-treeview .fp-filename-icon');
+      if (await uploadedEntry.count() > 0) throw new Error('Existing draft must not be replaced');
 
       const focusedUploadInput = this.page.locator('.moodle-dialogue-focused .fp-upload-form input[type="file"]:visible');
       const visibleUploadInput = this.page.locator('.fp-upload-form input[type="file"]:visible');
+      const loadingIndicator = this.page.locator(
+        '.moodle-dialogue-focused .fp-content-loading:visible, .moodle-dialogue-focused .fp-loading:visible, .filepicker .fp-content-loading:visible, .filepicker .fp-loading:visible',
+      );
+
+      const waitForRepoListsToSettle = async (timeoutMs: number): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (pendingRepoLists.size === 0 && (await loadingIndicator.count()) === 0) {
+            // Allow YUI core_filepicker DOM rebuilds from completed action=list responses to flush.
+            await this.page.waitForTimeout(80);
+            if (pendingRepoLists.size === 0 && (await loadingIndicator.count()) === 0) return;
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (pendingRepoLists.size === 0 && (await loadingIndicator.count()) > 0) {
+            await loadingIndicator.first().waitFor({ state: 'hidden', timeout: Math.min(remaining, 1_000) }).catch(() => undefined);
+          } else {
+            await this.page.waitForTimeout(Math.min(remaining, 50));
+          }
+        }
+      };
 
       if (hasFileManager && (await focusedUploadInput.count()) === 0 && (await visibleUploadInput.count()) === 0) {
         const visibleAddButton = fileManager.locator('.fp-btn-add a:visible, .fp-btn-add button:visible');
@@ -808,6 +837,23 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
           await clickSingle(addButton);
           const repoArea = this.page.locator('.moodle-dialogue-focused .fp-repo-area:visible, .fp-repo-area:visible');
           await repoArea.or(focusedUploadInput).or(visibleUploadInput).first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => undefined);
+          await waitForRepoListsToSettle(5_000);
+
+          const activeUploadRepo = this.page.locator(
+            '.moodle-dialogue-focused .fp-repo-area .fp-repo.active:visible, .fp-repo-area .fp-repo.active:visible',
+          ).filter({ hasText: /subir un archivo|upload a file/i });
+
+          // If Moodle's recentrepository already selected "Subir un archivo", wait for its auto-load
+          // to render the upload form instead of firing a duplicate repository_ajax.php?action=list.
+          if (
+            (await focusedUploadInput.count()) === 0
+            && (await visibleUploadInput.count()) === 0
+            && (await activeUploadRepo.count()) > 0
+          ) {
+            await focusedUploadInput.or(visibleUploadInput).first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => undefined);
+            await waitForRepoListsToSettle(5_000);
+          }
+
           if ((await focusedUploadInput.count()) === 0 && (await visibleUploadInput.count()) === 0) {
             const focusedRepo = this.page.locator('.moodle-dialogue-focused .fp-repo-area .fp-repo:visible').filter({ hasText: /subir un archivo|upload a file/i });
             const visibleRepo = this.page.locator('.fp-repo-area .fp-repo:visible').filter({ hasText: /subir un archivo|upload a file/i });
@@ -815,42 +861,44 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
             const repo = (await focusedRepo.count()) > 0 ? focusedRepo : (await visibleRepo.count()) > 0 ? visibleRepo : fallbackRepo;
             await clickSingle(repo);
             await focusedUploadInput.or(visibleUploadInput).first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => undefined);
+            await waitForRepoListsToSettle(5_000);
           }
         }
       }
 
-      const inputCandidates: Locator[] = [
-        focusedUploadInput,
-        visibleUploadInput,
-        this.page.locator('.moodle-dialogue-focused .fp-upload-form input[type="file"]'),
-        this.page.locator('.fp-upload-form input[type="file"]'),
-        this.page.locator('input[type="file"]:visible'),
-        this.page.locator('input[type="file"]'),
-      ];
-      let input: Locator | null = null;
-      for (const candidate of inputCandidates) {
-        const count = await candidate.count();
-        if (count === 1) {
-          input = candidate;
-          break;
+      const resolveUploadInput = async (): Promise<Locator> => {
+        const inputCandidates: Locator[] = [
+          focusedUploadInput,
+          visibleUploadInput,
+          this.page.locator('.moodle-dialogue-focused .fp-upload-form input[type="file"]'),
+          this.page.locator('.fp-upload-form input[type="file"]'),
+          this.page.locator('input[type="file"]:visible'),
+          this.page.locator('input[type="file"]'),
+        ];
+        for (const candidate of inputCandidates) {
+          const count = await candidate.count();
+          if (count === 1) return candidate;
+          if (count > 1 && (candidate === focusedUploadInput || candidate === visibleUploadInput)) {
+            throw new Error('Ambiguous Moodle file upload');
+          }
         }
-        if (count > 1 && (candidate === focusedUploadInput || candidate === visibleUploadInput)) {
-          throw new Error('Ambiguous Moodle file upload');
-        }
-      }
-      if (!input) throw new Error('Ambiguous Moodle file upload');
-      await input.setInputFiles(payload);
+        throw new Error('Ambiguous Moodle file upload');
+      };
 
-      const focusedUploadBtn = this.page.locator('.moodle-dialogue-focused .fp-upload-btn:visible');
-      const visibleUploadBtn = this.page.locator('.fp-upload-btn:visible');
-      const pickerUpload = (await focusedUploadBtn.count()) > 0
-        ? focusedUploadBtn
-        : (await visibleUploadBtn.count()) > 0
-          ? visibleUploadBtn
-          : hasFileManager
-            ? this.page.locator('.fp-upload-btn')
-            : null;
-      if (pickerUpload && (await pickerUpload.count()) > 0) {
+      const resolvePickerUploadBtn = async (): Promise<Locator | null> => {
+        const focusedUploadBtn = this.page.locator('.moodle-dialogue-focused .fp-upload-btn:visible');
+        const visibleUploadBtn = this.page.locator('.fp-upload-btn:visible');
+        const btn = (await focusedUploadBtn.count()) > 0
+          ? focusedUploadBtn
+          : (await visibleUploadBtn.count()) > 0
+            ? visibleUploadBtn
+            : hasFileManager
+              ? this.page.locator('.fp-upload-btn')
+              : null;
+        return btn && (await btn.count()) > 0 ? btn : null;
+      };
+
+      const fillSaveAsIfPresent = async (): Promise<void> => {
         const focusedSaveAs = this.page.locator('.moodle-dialogue-focused .fp-upload-form input[name="title"]:visible');
         const visibleSaveAs = this.page.locator('.fp-upload-form input[name="title"]:visible');
         const saveAs = (await focusedSaveAs.count()) === 1
@@ -859,10 +907,53 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
             ? visibleSaveAs
             : this.page.locator('.fp-upload-form input[name="title"]');
         if ((await saveAs.count()) === 1) await saveAs.fill(attachment.originalName);
-        if (await pickerUpload.count() !== 1) throw new Error('Expected one Moodle control');
+      };
+
+      const hasAttachedFile = async (locator: Locator): Promise<boolean> => (
+        locator.evaluate((el) => el instanceof HTMLInputElement && Boolean(el.files && el.files.length === 1)).catch(() => false)
+      );
+
+      let input = await resolveUploadInput();
+      await input.setInputFiles(payload);
+
+      const pickerUpload = await resolvePickerUploadBtn();
+      if (pickerUpload) {
+        await fillSaveAsIfPresent();
+        await waitForRepoListsToSettle(3_000);
+        input = await resolveUploadInput();
+        if (!(await hasAttachedFile(input))) {
+          await input.setInputFiles(payload);
+          await fillSaveAsIfPresent();
+          await waitForRepoListsToSettle(3_000);
+          input = await resolveUploadInput();
+        }
+        if (!(await hasAttachedFile(input))) {
+          throw new Error('Moodle filepicker cleared the selected file before upload');
+        }
+        const uploadBtn = await resolvePickerUploadBtn();
+        if (!uploadBtn || (await uploadBtn.count()) !== 1) throw new Error('Expected one Moodle control');
         this.mutated = true;
-        await pickerUpload.click();
-        await fileManager.locator('.fp-file:not(.fp-folder)').first().waitFor({ state: 'visible', timeout: 12_000 });
+        await uploadBtn.click();
+
+        const errorDialog = this.page
+          .locator('.moodle-dialogue-focused .fp-msg-error .fp-msg-text:visible, .moodle-dialogue-focused .fp-msg-error:visible, .moodle-exception-message:visible')
+          .filter({ hasText: /\S/ });
+        const uploadWait = uploadedEntry.first().waitFor({ state: 'visible', timeout: 25_000 }).then(
+          () => ({ kind: 'uploaded' as const }),
+          (error: unknown) => ({ kind: 'timeout' as const, error }),
+        );
+        const errorWait = errorDialog.first().waitFor({ state: 'visible', timeout: 25_000 }).then(
+          async () => ({
+            kind: 'error' as const,
+            message: normalizeText(await errorDialog.first().innerText().catch(() => '')),
+          }),
+          () => uploadWait,
+        );
+        const outcome = await Promise.race([uploadWait, errorWait]);
+        if (outcome.kind === 'timeout') throw outcome.error;
+        if (outcome.kind === 'error') {
+          throw new Error(`Moodle rejected file upload: ${outcome.message || 'upload rejected'}`);
+        }
         await this.page.locator('.moodle-dialogue-focused').first().waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
       }
       this.mutated = true;
@@ -873,6 +964,8 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
       await requirePortalPage(this.page, this.portal);
     } finally {
       this.page.off('request', onRequest);
+      this.page.off('requestfinished', onRequestDone);
+      this.page.off('requestfailed', onRequestDone);
     }
   }
 
@@ -881,7 +974,7 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
   async submitForGrading(): Promise<void> {
     await verifyIdentity(this.page, this.portal, this.expectedIdentity);
     const onRequest = (req: Request) => {
-      if (!['GET', 'HEAD'].includes(req.method())) this.mutated = true;
+      if (!isReadOnlyMoodleRequest(req, this.portal)) this.mutated = true;
     };
     this.page.on('request', onRequest);
     try {
@@ -919,20 +1012,85 @@ const READONLY_MOODLE_AJAX_METHODS = new Set<string>([
   'core_course_get_recent_courses',
 ]);
 
+function isSamePortalPathname(url: URL, portal: string, suffix: string): boolean {
+  const normalizedRoot = new URL(portal);
+  if (!normalizedRoot.pathname.endsWith('/')) normalizedRoot.pathname += '/';
+  const expectedPathname = new URL(suffix, normalizedRoot).pathname;
+  return (
+    url.protocol === 'https:'
+    && url.origin === normalizedRoot.origin
+    && !url.username
+    && !url.password
+    && url.pathname === expectedPathname
+  );
+}
+
+const MAX_READONLY_FORM_BYTES = 16_384;
+
+function hasNoMutationPayloadOverride(req: Request): boolean {
+  const headers = req.headers();
+  const contentType = (headers['content-type'] ?? '').toLowerCase().trim();
+  const mediaType = contentType.split(';', 1)[0]?.trim() ?? '';
+  const isFormUrlEncoded = mediaType === 'application/x-www-form-urlencoded';
+  const raw = req.postData();
+  const buffer = req.postDataBuffer();
+  const declaredLength = Number(headers['content-length'] ?? '');
+
+  if (buffer && buffer.byteLength > MAX_READONLY_FORM_BYTES) return false;
+  if (raw && raw.length > MAX_READONLY_FORM_BYTES) return false;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_READONLY_FORM_BYTES) return false;
+
+  if (!raw) {
+    if (buffer && buffer.byteLength > 0) return false;
+    if (Number.isFinite(declaredLength) && declaredLength > 0) return false;
+    return mediaType === '' || isFormUrlEncoded;
+  }
+
+  if (!isFormUrlEncoded) return false;
+
+  const params = new URLSearchParams(raw);
+  for (const [key, value] of params) {
+    const normalizedKey = key.trim().toLowerCase();
+    if (normalizedKey === 'repo_upload_file') return false;
+    if (normalizedKey === 'action' && value.trim().toLowerCase() !== 'list') return false;
+  }
+  return true;
+}
+
+function isReadOnlyRepoListRequest(req: Request, portal: string): boolean {
+  if (req.isNavigationRequest() || req.method() !== 'POST') return false;
+  try {
+    const url = new URL(req.url());
+    if (!isSamePortalPathname(url, portal, 'repository/repository_ajax.php')) return false;
+    const actions = url.searchParams.getAll('action');
+    if (actions.length !== 1 || actions[0] !== 'list') return false;
+    return hasNoMutationPayloadOverride(req);
+  } catch {
+    return false;
+  }
+}
+
+function isReadOnlyMoodleRequest(req: Request, portal: string): boolean {
+  if (['GET', 'HEAD'].includes(req.method())) return true;
+  if (isAllowedReadOnlyMoodleAjax(req, portal)) return true;
+  if (req.isNavigationRequest() || req.method() !== 'POST') return false;
+  try {
+    const url = new URL(req.url());
+    const actions = url.searchParams.getAll('action');
+    if (actions.length !== 1 || actions[0] !== 'list') return false;
+    const isRepoOrDraftList = isSamePortalPathname(url, portal, 'repository/repository_ajax.php')
+      || isSamePortalPathname(url, portal, 'repository/draftfiles_ajax.php');
+    return isRepoOrDraftList && hasNoMutationPayloadOverride(req);
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedReadOnlyMoodleAjax(request: Request, portal: string): boolean {
   if (request.isNavigationRequest() || request.method() !== 'POST') return false;
   try {
-    const normalizedRoot = new URL(portal);
-    if (!normalizedRoot.pathname.endsWith('/')) normalizedRoot.pathname += '/';
-    const expectedPathname = new URL('lib/ajax/service.php', normalizedRoot).pathname;
     const url = new URL(request.url());
-    if (
-      url.protocol !== 'https:'
-      || url.origin !== normalizedRoot.origin
-      || url.username
-      || url.password
-      || url.pathname !== expectedPathname
-    ) {
+    if (!isSamePortalPathname(url, portal, 'lib/ajax/service.php')) {
       return false;
     }
   } catch {

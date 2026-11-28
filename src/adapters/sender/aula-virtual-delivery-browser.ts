@@ -23,6 +23,7 @@ export interface DeliveryPageReader {
 export interface DeliveryPageEditor extends DeliveryPageReader {
   attachAndSave(attachment: AuthorizedAttachment): Promise<void>;
   submitForGrading(): Promise<void>;
+  removeSubmission?(): Promise<void>;
   hasMutated?(): boolean;
 }
 

@@ -215,6 +215,12 @@
             {{/if}}
 
             {{#if session.isConnected}}
+              {{#if autoSync.running}}
+                <div class="status-strip status-strip--info" role="status">
+                  <span class="status-dot status-dot--warning" aria-hidden="true"></span>
+                  <p>Sincronizando tus tareas de DUTIC automáticamente…</p>
+                </div>
+              {{/if}}
               <div class="connected-summary">
                 <div>
                   <p class="connected-label">Espacio activo</p>

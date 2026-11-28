@@ -76,7 +76,14 @@ export function readAulaCapture(
   try {
     const assignments = response.assignments.map((item) => parseAssignment(item, portalUrl))
       .filter((item) => visibleDeadline(item.deadline, now));
-    return { kind: 'success', assignments };
+    const submittedExternalIds = Array.isArray(response.submittedExternalIds)
+      ? response.submittedExternalIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined;
+    return {
+      kind: 'success',
+      assignments,
+      ...(submittedExternalIds ? { submittedExternalIds } : {}),
+    };
   } catch {
     return { kind: 'failed' };
   }

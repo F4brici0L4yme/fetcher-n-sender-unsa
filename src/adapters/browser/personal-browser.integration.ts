@@ -1674,6 +1674,121 @@ test('Moodle 4.x filepicker async repository_ajax list form-rerender race still 
   assert.equal(result.evidence?.fileName, 'Articulo.pdf');
 });
 
+test('PersonalBrowser.fetch returns submittedExternalIds without loading heavy images, and PersonalBrowser.remove deletes submission in DUTIC', async (t) => {
+  assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
+  const url = new URL(process.env.DATABASE_URL);
+  const database = 'browser_test_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({ connectionString: url.href });
+  await admin.query('create database ' + database);
+  url.pathname = '/' + database;
+  const pool = new Pool({ connectionString: url.href });
+  await migrate(drizzle(pool), { migrationsFolder: 'src/adapters/persistence/migrations' });
+  const root = await mkdtemp(join(tmpdir(), 'personal-remove-'));
+  let submitted = true;
+  let imageRequestedDuringCapture = false;
+  let connectedNotified = '';
+
+  const launch = async (profileDir: string, headless: boolean): Promise<BrowserContext> => {
+    const context = await chromium.launchPersistentContext(profileDir, {
+      headless: true,
+      chromiumSandbox: true,
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    });
+    if (!headless) await context.addCookies([{ name: 'MoodleSession', value: 'synthetic-session', url: portal }]);
+    await context.route('**/*', async (route) => {
+      const req = route.request();
+      const u = new URL(req.url());
+      if (u.origin !== new URL(portal).origin) return route.abort();
+      if (!(await req.headerValue('cookie'))?.includes('MoodleSession=synthetic-session')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<form id="login"><input name="username"></form>' });
+      }
+      if (u.pathname.endsWith('/logo.png')) {
+        imageRequestedDuringCapture = true;
+        return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('') });
+      }
+      let body = '';
+      if (u.pathname.endsWith('/user/profile.php')) {
+        body = `<div class="userprofile"><dl><dt>Dirección de correo</dt><dd><a href="mailto:${email}">${email}</a></dd></dl></div>`;
+      } else if (u.pathname.endsWith('/my/') || u.pathname.endsWith('/my/courses.php')) {
+        body = `<img src="${portal}logo.png"><a href="${portal}course/view.php?id=55">Curso Test</a>`;
+      } else if (u.pathname.endsWith('/course/view.php')) {
+        body = `<h1>26B TEST: CURSO</h1><a href="${portal}mod/assign/view.php?id=404">Tarea Entregada</a><a href="${portal}mod/assign/view.php?id=405">Tarea Abierta</a>`;
+      } else if (u.pathname.endsWith('/mod/assign/view.php')) {
+        const id = u.searchParams.get('id');
+        if (u.searchParams.get('action') === 'removesubmissionconfirm') {
+          if (req.method() === 'POST') {
+            submitted = false;
+            await route.fulfill({ status: 303, headers: { location: `${portal}mod/assign/view.php?id=${id}` } });
+            return;
+          }
+          body = `<main><h1>Confirmar</h1><form method="post" action="${portal}mod/assign/view.php?id=${id}&action=removesubmissionconfirm"><button type="submit">Continuar</button></form></main>`;
+        } else if (id === '404') {
+          body = `
+            <main>
+              <div class="page-header-headings"><h1>Tarea Entregada</h1></div>
+              <div class="submissionstatustable"><table>
+                <tr><th>Estado de la entrega</th><td>${submitted ? 'Enviado para calificar' : 'Todavía no se han realizado envíos'}</td></tr>
+                <tr><th>Archivos enviados</th><td>${submitted ? `<a href="${portal}pluginfile.php/1/assignsubmission_file/submission_files/1/Doc.pdf">Doc.pdf</a>` : ''}</td></tr>
+              </table></div>
+              ${submitted ? `<form method="get" action="${portal}mod/assign/view.php"><input type="hidden" name="id" value="404"><input type="hidden" name="action" value="removesubmissionconfirm"><button type="submit">Borrar entrega</button></form>` : ''}
+            </main>`;
+        } else {
+          body = `
+            <main>
+              <nav class="breadcrumb"><a href="${portal}course/view.php?id=55">26B TEST: CURSO</a></nav>
+              <div class="page-header-headings"><h1>Tarea Abierta</h1></div>
+              <div class="submissionstatustable"><table>
+                <tr><th>Estado de la entrega</th><td>Todavía no se han realizado envíos</td></tr>
+              </table></div>
+            </main>`;
+        }
+      }
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<body class="loggedin"><div class="usermenu"><a href="${portal}user/profile.php">Perfil</a></div>${body}</body>`,
+      });
+    });
+    return context;
+  };
+
+  const browser = new PersonalBrowser(pool, {
+    portalUrl: portal,
+    profileDir: join(root, 'profiles'),
+    accountNamespace: 'personal-remove',
+    initialAccountId: 'initial',
+    viewer: { async start() {}, async stop() {} },
+  }, { launch, loginTimeoutMs: 15000, loginPollMs: 20 });
+  browser.onConnected((acc) => { connectedNotified = acc; });
+
+  t.after(async () => {
+    await browser.close();
+    await pool.end();
+    await admin.query('drop database ' + database);
+    await admin.end();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await browser.initialize();
+  await browser.connect(email);
+  for (let n = 0; n < 500 && (await browser.status()).state === 'connecting'; n++) await sleep(20);
+  assert.equal((await browser.status()).state, 'connected');
+  assert.equal(connectedNotified, browser.current());
+
+  const fetched = await browser.fetch({ jobId: 's-1', accountId: browser.current() });
+  assert.equal(fetched.kind, 'success');
+  assert.equal(imageRequestedDuringCapture, false, 'Images must be aborted during read-only capture');
+  assert.deepEqual(fetched.assignments.map((a) => a.externalId), ['405']);
+  assert.deepEqual(fetched.submittedExternalIds, ['404']);
+
+  const removed = await browser.remove({
+    accountId: browser.current(),
+    externalId: '404',
+    activityUrl: `${portal}mod/assign/view.php?id=404`,
+  });
+  assert.equal(removed.state, 'removed');
+  assert.equal(submitted, false);
+});
+
 test('Moodle 4.x show_recent_repository() race, private-repo switch, and read-only action=list mutation guard', async (t) => {
   assert.ok(process.env.DATABASE_URL, 'Run in Docker with isolated PostgreSQL.');
   const url = new URL(process.env.DATABASE_URL);

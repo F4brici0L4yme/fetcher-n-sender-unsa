@@ -454,7 +454,16 @@ async function isRestrictedActivity(page: Page): Promise<boolean> {
   return (await page.locator('.errorbox, .errormessage, [data-rel="fatalerror"], .availabilityinfo').count()) > 0;
 }
 
+export interface CaptureAssignmentsOutcome {
+  assignments: CapturedAssignment[];
+  submittedExternalIds: string[];
+}
+
 export async function captureAssignments(page: Page, portal: string): Promise<CapturedAssignment[]> {
+  return (await captureAssignmentsDetailed(page, portal)).assignments;
+}
+
+export async function captureAssignmentsDetailed(page: Page, portal: string): Promise<CaptureAssignmentsOutcome> {
   const courses = new Set<string>();
   const courseNames = new Map<string, string>();
   const activities = new Set<string>();
@@ -463,36 +472,32 @@ export async function captureAssignments(page: Page, portal: string): Promise<Ca
   const myCoursesUrl = new URL('my/courses.php', portal).href;
   const queue = [myUrl, myCoursesUrl];
   let seededProfileFallback = false;
-  // Bounded traversal only follows course, assignment and pagination links, never arbitrary portal links.
-  while (queue.length) {
-    const url = queue.shift()!;
-    if (visited.has(url)) continue;
-    if (visited.size >= 150) throw new Error('Capture pagination limit exceeded');
-    visited.add(url);
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await requirePortalPage(page, portal);
+
+  const inspectCourseOrDashboardPage = async (targetPage: Page, url: string) => {
+    await targetPage.goto(url, { waitUntil: 'domcontentloaded' });
+    await requirePortalPage(targetPage, portal);
     const targetPathname = new URL(url).pathname;
-    const currentPathname = new URL(page.url()).pathname;
+    const currentPathname = new URL(targetPage.url()).pathname;
     const isDashboardPage = /\/my\/(?:index\.php|courses\.php)?$/.test(targetPathname)
       || /\/my\/(?:index\.php|courses\.php)?$/.test(currentPathname);
     if (isDashboardPage) {
-      await page.locator('a[href*="/course/view.php"]').first().waitFor({ state: 'attached', timeout: 2500 }).catch(() => undefined);
+      await targetPage.locator('a[href*="/course/view.php"]').first().waitFor({ state: 'attached', timeout: 2500 }).catch(() => undefined);
     }
-    const idKey = courseIdKey(url) ?? courseIdKey(page.url());
+    const idKey = courseIdKey(url) ?? courseIdKey(targetPage.url());
     if (idKey) {
-      const heading = await extractCourseHeading(page);
-      const finalUrl = validatePortalLink(page.url(), portal, true);
+      const heading = await extractCourseHeading(targetPage);
+      const finalUrl = validatePortalLink(targetPage.url(), portal, true);
       recordCourseName(courseNames, [url, finalUrl, idKey], heading);
     }
-    for (const activity of await links(page, 'a[href*="/mod/assign/view.php"]', portal)) {
+    for (const activity of await links(targetPage, 'a[href*="/mod/assign/view.php"]', portal)) {
       const canonical = canonicalizeAssignmentUrl(activity, portal);
       if (canonical) activities.add(canonical);
     }
-    for (const course of await links(page, 'a[href*="/course/view.php"]', portal)) {
+    for (const course of await links(targetPage, 'a[href*="/course/view.php"]', portal)) {
       if (!courses.has(course)) { courses.add(course); queue.push(course); }
     }
     if (targetPathname.endsWith('/user/profile.php') || currentPathname.endsWith('/user/profile.php')) {
-      for (const userLink of await links(page, 'a[href*="/user/view.php"]', portal)) {
+      for (const userLink of await links(targetPage, 'a[href*="/user/view.php"]', portal)) {
         const courseId = new URL(userLink).searchParams.get('course')?.trim();
         if (!courseId || !/^\d+$/.test(courseId)) continue;
         const canonicalCourse = validatePortalLink(new URL(`course/view.php?id=${courseId}`, portal).href, portal, true);
@@ -502,7 +507,7 @@ export async function captureAssignments(page: Page, portal: string): Promise<Ca
         }
       }
     }
-    for (const next of await links(page, '.pagination a[href], .paging a[href], a[rel="next"]', portal)) {
+    for (const next of await links(targetPage, '.pagination a[href], .paging a[href], a[rel="next"]', portal)) {
       if (!visited.has(next)) queue.push(next);
     }
     if (!seededProfileFallback && visited.has(myUrl) && visited.has(myCoursesUrl) && courses.size === 0) {
@@ -511,27 +516,102 @@ export async function captureAssignments(page: Page, portal: string): Promise<Ca
       if (profileUrl && !visited.has(profileUrl)) queue.push(profileUrl);
     }
     if (courses.size > 50 || activities.size > 500) throw new Error('Capture activity limit exceeded');
+  };
+
+  // Phase 1: discover dashboards / profile fallback on the primary tab.
+  while (queue.length && courses.size === 0) {
+    const url = queue.shift()!;
+    if (visited.has(url)) continue;
+    if (visited.size >= 150) throw new Error('Capture pagination limit exceeded');
+    visited.add(url);
+    await inspectCourseOrDashboardPage(page, url);
   }
+
+  // Phase 2: crawl discovered courses & pagination with bounded concurrency (3 tabs).
+  if (queue.length > 0) {
+    const coursePool = await Promise.all([page, page.context().newPage(), page.context().newPage()]);
+    try {
+      let activeWorkers = 0;
+      const nextCourseUrl = (): string | undefined => {
+        while (queue.length) {
+          const candidate = queue.shift()!;
+          if (visited.has(candidate)) continue;
+          if (visited.size >= 150) throw new Error('Capture pagination limit exceeded');
+          visited.add(candidate);
+          return candidate;
+        }
+        return undefined;
+      };
+      await Promise.all(coursePool.map(async (workerPage) => {
+        for (;;) {
+          const nextUrl = nextCourseUrl();
+          if (!nextUrl) {
+            if (activeWorkers === 0) return;
+            await workerPage.waitForTimeout(40);
+            continue;
+          }
+          activeWorkers += 1;
+          try {
+            await inspectCourseOrDashboardPage(workerPage, nextUrl);
+          } finally {
+            activeWorkers -= 1;
+          }
+        }
+      }));
+    } finally {
+      for (const extra of coursePool.slice(1)) {
+        await extra.close().catch(() => undefined);
+      }
+    }
+  }
+
+  // Phase 3: inspect discovered assignment pages with bounded concurrency (4 tabs).
   const assignments: CapturedAssignment[] = [];
-  for (const activityUrl of activities) {
-    await page.goto(activityUrl, { waitUntil: 'domcontentloaded' });
-    await requirePortalPage(page, portal);
-    if (await isRestrictedActivity(page)) continue;
-    const observation = await assignmentObservation(page);
-    if (observation.state === 'submitted' || observation.state === 'closed') continue;
-    const externalId = new URL(activityUrl).searchParams.get('id');
-    const title = await extractAssignmentTitle(page);
-    const course = await resolveCourseName(page, portal, courseNames, title);
-    if (!externalId || !/^\d+$/.test(externalId) || !title || !course) throw new Error('Missing assignment identity');
-    const parsedDeadline = await extractDeadline(page);
-    const deadline = parsedDeadline
-      && !visibleDeadline(parsedDeadline, new Date())
-      && await hasOpenSubmissionAction(page)
-      ? null
-      : parsedDeadline;
-    assignments.push({ externalId, title, course, activityUrl, deadline, destination: 'aula_virtual' });
+  const submittedExternalIds: string[] = [];
+  const activityList = Array.from(activities);
+  if (activityList.length > 0) {
+    const tabCount = Math.min(4, activityList.length);
+    const activityTabs: Page[] = [page];
+    for (let i = 1; i < tabCount; i += 1) {
+      activityTabs.push(await page.context().newPage());
+    }
+    try {
+      let cursor = 0;
+      await Promise.all(activityTabs.map(async (workerPage) => {
+        for (;;) {
+          const index = cursor;
+          if (index >= activityList.length) return;
+          cursor += 1;
+          const activityUrl = activityList[index]!;
+          await workerPage.goto(activityUrl, { waitUntil: 'domcontentloaded' });
+          await requirePortalPage(workerPage, portal);
+          if (await isRestrictedActivity(workerPage)) continue;
+          const observation = await assignmentObservation(workerPage);
+          const externalId = new URL(activityUrl).searchParams.get('id');
+          if (observation.state === 'submitted') {
+            if (externalId && /^\d+$/.test(externalId)) submittedExternalIds.push(externalId);
+            continue;
+          }
+          if (observation.state === 'closed') continue;
+          const title = await extractAssignmentTitle(workerPage);
+          const course = await resolveCourseName(workerPage, portal, courseNames, title);
+          if (!externalId || !/^\d+$/.test(externalId) || !title || !course) throw new Error('Missing assignment identity');
+          const parsedDeadline = await extractDeadline(workerPage);
+          const deadline = parsedDeadline
+            && !visibleDeadline(parsedDeadline, new Date())
+            && await hasOpenSubmissionAction(workerPage)
+            ? null
+            : parsedDeadline;
+          assignments.push({ externalId, title, course, activityUrl, deadline, destination: 'aula_virtual' });
+        }
+      }));
+    } finally {
+      for (const extra of activityTabs.slice(1)) {
+        await extra.close().catch(() => undefined);
+      }
+    }
   }
-  return assignments;
+  return { assignments, submittedExternalIds };
 }
 
 async function assignmentObservation(page: Page) {
@@ -1004,6 +1084,47 @@ export class MoodleDeliveryPage implements DeliveryPageEditor {
     }
   }
 
+  async removeSubmission(): Promise<void> {
+    await verifyIdentity(this.page, this.portal, this.expectedIdentity);
+    await this.page.goto(this.target.activityUrl, { waitUntil: 'domcontentloaded' });
+    await requirePortalPage(this.page, this.portal);
+    const initial = await assignmentObservation(this.page);
+    if (initial.state === 'open' && initial.attachments.length === 0) return;
+
+    const removePattern = /^(borrar entrega|eliminar entrega|quitar entrega|remove submission)$/i;
+    const removeControl = actionControl(this.page, removePattern);
+    if ((await removeControl.count()) !== 1) {
+      throw new Error('Submission removal is not available in DUTIC');
+    }
+
+    const onRequest = (req: Request) => {
+      if (!isReadOnlyMoodleRequest(req, this.portal)) this.mutated = true;
+    };
+    this.page.on('request', onRequest);
+    try {
+      const currentUrl = this.page.url();
+      await Promise.all([
+        this.page.waitForURL((url) => url.href !== currentUrl, { waitUntil: 'domcontentloaded' }).catch(() => this.page.waitForLoadState('domcontentloaded')),
+        removeControl.click(),
+      ]);
+      if (this.page.url() === currentUrl) await this.page.waitForLoadState('domcontentloaded');
+      await requirePortalPage(this.page, this.portal);
+
+      const confirm = actionControl(this.page, CONFIRM_CONTROL_PATTERN);
+      if ((await confirm.count()) === 1) {
+        const confirmUrl = this.page.url();
+        this.mutated = true;
+        await Promise.all([
+          this.page.waitForURL((url) => url.href !== confirmUrl, { waitUntil: 'domcontentloaded' }).catch(() => this.page.waitForLoadState('domcontentloaded')),
+          confirm.click(),
+        ]);
+        await requirePortalPage(this.page, this.portal);
+      }
+    } finally {
+      this.page.off('request', onRequest);
+    }
+  }
+
   close() { return this.closeContext(); }
 }
 
@@ -1114,12 +1235,20 @@ function isAllowedReadOnlyMoodleAjax(request: Request, portal: string): boolean 
   }
 }
 
-export async function secureContext(context: BrowserContext, portal: string, readOnly: boolean) {
+export async function secureContext(
+  context: BrowserContext,
+  portal: string,
+  readOnly: boolean,
+  options: { blockHeavyAssets?: boolean } = {},
+) {
   context.setDefaultTimeout(12_000);
   context.setDefaultNavigationTimeout(25_000);
   await context.route('**/*', async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && !validatePortalLink(request.url(), portal, readOnly)) return route.abort();
+    if (readOnly && options.blockHeavyAssets && ['image', 'media', 'font'].includes(request.resourceType())) {
+      return route.abort();
+    }
     if (readOnly && !['GET', 'HEAD'].includes(request.method()) && !isAllowedReadOnlyMoodleAjax(request, portal)) {
       return route.abort();
     }

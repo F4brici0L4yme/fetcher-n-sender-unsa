@@ -40,6 +40,7 @@ export interface TaskView extends CapturedAssignment {
   taskId: string;
   currentPdf: PdfSummary | null;
   delivery: Extract<JobView, { kind: 'delivery' }> | null;
+  portalSubmitted?: boolean;
 }
 
 export interface DeliveryOrder extends PdfSummary {
@@ -55,7 +56,7 @@ export interface StoredDeliveryOrder extends Omit<DeliveryOrder, 'localFilePath'
 }
 
 export type CaptureResult =
-  | { kind: 'success'; assignments: CapturedAssignment[] }
+  | { kind: 'success'; assignments: CapturedAssignment[]; submittedExternalIds?: string[] }
   | { kind: 'session_expired' | 'unavailable' | 'failed' };
 
 export type DeliveryResult =
@@ -67,6 +68,7 @@ export class ApplicationError extends Error {
     readonly code: 'not_found' | 'invalid_capture' | 'invalid_pdf' | 'stale_pdf'
       | 'unsupported_destination' | 'delivery_pending' | 'delivery_not_uncertain'
       | 'delivery_confirmed' | 'delivery_active'
+      | 'removal_unavailable' | 'removal_failed'
       | 'proposal_not_pending' | 'invalid_policy',
     message: string,
   ) {

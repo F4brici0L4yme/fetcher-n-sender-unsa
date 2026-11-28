@@ -71,6 +71,7 @@ function setupHarness() {
     },
     requestVerification: async () => {},
     discardDelivery: async () => ({ proofStorageKey: null }),
+    clearTaskSubmission: async () => ({ proofStorageKeys: [] }),
     find: async (_acc, jobId) => jobs.get(jobId) ?? null,
   };
   const agentRepo: AgentAutomationRepository = {

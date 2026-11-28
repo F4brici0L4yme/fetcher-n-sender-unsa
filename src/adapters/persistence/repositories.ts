@@ -35,6 +35,7 @@ async function upsertCapturedTasks(db: Pick<Database, 'insert'>, accountId: stri
     ...task, accountId,
     deadlineDate: deadline && isDateOnly(deadline) ? deadline : null,
     deadlineAt: deadline && !isDateOnly(deadline) ? deadline : null,
+    portalSubmitted: false,
   }));
   if (rows.length) {
     await db.insert(tasks).values(rows).onConflictDoUpdate({
@@ -42,7 +43,7 @@ async function upsertCapturedTasks(db: Pick<Database, 'insert'>, accountId: stri
       set: {
         course: sql`excluded.course`, title: sql`excluded.title`, activityUrl: sql`excluded.activity_url`,
         destination: sql`excluded.destination`, deadlineDate: sql`excluded.deadline_date`,
-        deadlineAt: sql`excluded.deadline_at`,
+        deadlineAt: sql`excluded.deadline_at`, portalSubmitted: false,
       },
     });
   }
@@ -128,6 +129,7 @@ export class PostgresTaskRepository implements TaskRepository {
         deadline: task.deadlineAt ? new Date(task.deadlineAt).toISOString() : task.deadlineDate,
         currentPdf: pdf ? { pdfId: pdf.id, originalName: pdf.originalName, sha256: pdf.sha256 } : null,
         delivery: state?.kind === 'delivery' ? state : null,
+        portalSubmitted: task.portalSubmitted,
       };
     });
   }
@@ -223,6 +225,46 @@ export class PostgresJobRepository implements JobRepository, SearchHistory {
     });
   }
 
+  async clearTaskSubmission(accountId: string, taskId: string): Promise<{ proofStorageKeys: string[] }> {
+    return this.db.transaction(async (tx) => {
+      const [task] = await tx.select({ id: tasks.id }).from(tasks)
+        .where(and(eq(tasks.accountId, accountId), eq(tasks.id, taskId)))
+        .for('update');
+      if (!task) throw new ApplicationError('not_found', 'La tarea no existe.');
+
+      const deliveryRows = await tx.select({
+        jobId: deliveries.jobId,
+        state: jobs.state,
+        proofStorageKey: deliveries.proofStorageKey,
+      }).from(deliveries)
+        .innerJoin(jobs, eq(jobs.id, deliveries.jobId))
+        .where(and(eq(deliveries.taskId, taskId), eq(jobs.accountId, accountId)))
+        .for('update');
+
+      if (deliveryRows.some((row) => row.state === 'authorized' || row.state === 'running')) {
+        throw new ApplicationError('delivery_active', 'Espera a que termine el intento en curso antes de borrar la entrega.');
+      }
+
+      const jobIds = deliveryRows.map((row) => row.jobId);
+      const proofStorageKeys = deliveryRows
+        .map((row) => row.proofStorageKey)
+        .filter((key): key is string => Boolean(key));
+
+      if (jobIds.length > 0) {
+        await tx.update(agentDeliveryProposals)
+          .set({ deliveryJobId: null, updatedAt: sql`now()` })
+          .where(inArray(agentDeliveryProposals.deliveryJobId, jobIds));
+        await tx.delete(deliveries).where(inArray(deliveries.jobId, jobIds));
+        await tx.delete(jobs).where(and(inArray(jobs.id, jobIds), eq(jobs.accountId, accountId)));
+      }
+
+      await tx.update(tasks).set({ portalSubmitted: false })
+        .where(and(eq(tasks.id, taskId), eq(tasks.accountId, accountId)));
+
+      return { proofStorageKeys };
+    });
+  }
+
   async latestSearch(accountId: string): Promise<Extract<JobView, { kind: 'search' }> | null> {
     const [job] = await this.db.select().from(jobs)
       .where(and(eq(jobs.accountId, accountId), eq(jobs.kind, 'search')))
@@ -305,11 +347,60 @@ class PostgresWorkerSession implements WorkerSession {
     });
   }
 
-  async completeSearch(jobId: string, assignments: CapturedAssignment[]): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  async completeSearch(
+    jobId: string,
+    assignments: CapturedAssignment[],
+    submittedExternalIds: string[] = [],
+  ): Promise<{ discardedProofKeys: string[] }> {
+    return this.db.transaction(async (tx) => {
+      const [searchJob] = await tx.select({ createdAt: jobs.createdAt }).from(jobs)
+        .where(and(eq(jobs.id, jobId), eq(jobs.accountId, this.accountId)));
       const updatedTasks = await upsertCapturedTasks(tx, this.accountId, assignments);
+      const discardedProofKeys: string[] = [];
+
+      const openExternalIds = Array.from(new Set(assignments.map((item) => item.externalId)));
+      if (openExternalIds.length > 0 && searchJob) {
+        const staleDeliveries = await tx.select({
+          jobId: deliveries.jobId,
+          proofStorageKey: deliveries.proofStorageKey,
+          jobCreatedAt: jobs.createdAt,
+        }).from(deliveries)
+          .innerJoin(jobs, eq(jobs.id, deliveries.jobId))
+          .innerJoin(tasks, eq(tasks.id, deliveries.taskId))
+          .where(and(
+            eq(tasks.accountId, this.accountId),
+            eq(jobs.accountId, this.accountId),
+            eq(jobs.state, 'confirmed'),
+            inArray(tasks.externalId, openExternalIds),
+          ))
+          .for('update');
+
+        const toClear = staleDeliveries.filter(
+          (row) => Date.parse(row.jobCreatedAt) < Date.parse(searchJob.createdAt),
+        );
+        if (toClear.length > 0) {
+          const staleJobIds = toClear.map((row) => row.jobId);
+          for (const row of toClear) {
+            if (row.proofStorageKey) discardedProofKeys.push(row.proofStorageKey);
+          }
+          await tx.update(agentDeliveryProposals)
+            .set({ deliveryJobId: null, updatedAt: sql`now()` })
+            .where(inArray(agentDeliveryProposals.deliveryJobId, staleJobIds));
+          await tx.delete(deliveries).where(inArray(deliveries.jobId, staleJobIds));
+          await tx.delete(jobs).where(and(inArray(jobs.id, staleJobIds), eq(jobs.accountId, this.accountId)));
+        }
+      }
+
+      const cleanSubmittedIds = Array.from(new Set(submittedExternalIds.filter((id) => id.trim().length > 0)))
+        .filter((id) => !openExternalIds.includes(id));
+      if (cleanSubmittedIds.length > 0) {
+        await tx.update(tasks).set({ portalSubmitted: true })
+          .where(and(eq(tasks.accountId, this.accountId), inArray(tasks.externalId, cleanSubmittedIds)));
+      }
+
       await tx.update(jobs).set({ state: 'completed', summary: 'Tareas actualizadas: ' + updatedTasks, updatedAt: sql`now()` })
         .where(and(eq(jobs.accountId, this.accountId), eq(jobs.id, jobId), eq(jobs.state, 'running')));
+      return { discardedProofKeys };
     });
   }
 

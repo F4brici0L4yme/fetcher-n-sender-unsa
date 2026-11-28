@@ -9,7 +9,8 @@ import { AssignmentFetcher, AssignmentSender, ASSIGNMENT_FETCHER, ASSIGNMENT_SEN
 import { AUTO_SYNC_MONITOR, type AutoSyncMonitor } from '../core/application/ports/agent';
 import { PERSONAL_SESSION, type PersonalSession } from '../core/application/ports/browser-session';
 import {
-  BuscarTareas, CargarPdf, ConsultarTrabajo, ConsultarUltimaBusqueda, DescartarIntentoEntrega, ListarTareas, SolicitarEntrega, VerificarEntrega, VerTarea,
+  BorrarEntregaPortal, BuscarTareas, CargarPdf, ConsultarTrabajo, ConsultarUltimaBusqueda,
+  DescartarIntentoEntrega, ListarTareas, SolicitarEntrega, VerificarEntrega, VerTarea,
 } from '../core/application/tasks';
 import { ConsultarRevisionCuenta, ConsultarRevisionTareas } from '../core/application/assignment-import';
 import { PersonalNotes } from '../core/application/notes';
@@ -43,6 +44,8 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
   private lastSyncAt: string | null = null;
   private nextSyncMs = 0;
   private syncRunning = false;
+  private lastActivityMs = Date.now();
+  private unsubscribeConnected?: () => void;
 
   constructor(
     private readonly worker: AcademicWorker,
@@ -57,11 +60,25 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
     pool.on('error', () => this.logger.warn('Se perdió una conexión de PostgreSQL.'));
   }
 
+  touchActivity(): void {
+    this.lastActivityMs = Date.now();
+    if (this.nextSyncMs > 0 && this.autoSyncIntervalSeconds > 0) {
+      const activeTarget = this.lastActivityMs + this.autoSyncIntervalSeconds * 1000;
+      if (activeTarget < this.nextSyncMs) this.nextSyncMs = activeTarget;
+    }
+  }
+
+  private effectiveIntervalSeconds(): number {
+    if (this.autoSyncIntervalSeconds <= 0) return 0;
+    const active = Date.now() - this.lastActivityMs < 180_000;
+    return active ? this.autoSyncIntervalSeconds : Math.max(this.autoSyncIntervalSeconds * 3, 180);
+  }
+
   status(): AutoSyncStatus {
     const enabled = this.enabled && Boolean(this.browser) && this.autoSyncIntervalSeconds > 0;
     return {
       enabled,
-      intervalSeconds: enabled ? this.autoSyncIntervalSeconds : 0,
+      intervalSeconds: enabled ? this.effectiveIntervalSeconds() : 0,
       lastSyncAt: this.lastSyncAt,
       nextSyncAt: enabled && this.nextSyncMs > 0 ? new Date(this.nextSyncMs).toISOString() : null,
       running: this.syncRunning,
@@ -69,7 +86,18 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
   }
 
   async onModuleInit() {
-    if (this.browser) await this.browser.initialize();
+    if (this.browser) {
+      await this.browser.initialize();
+      this.unsubscribeConnected = this.browser.onConnected(() => {
+        this.touchActivity();
+        this.lastConnectedAccount = null;
+        this.nextSyncMs = 0;
+        clearTimeout(this.timer);
+        if (!this.stopped && this.enabled) {
+          this.timer = setTimeout(() => this.poll(), 10);
+        }
+      });
+    }
     if (this.enabled) this.poll();
   }
 
@@ -89,10 +117,11 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
     const due = this.nextSyncMs > 0 && now >= this.nextSyncMs;
     if (!justConnected && !due) return;
 
+    const intervalSec = this.effectiveIntervalSeconds();
     const latest = await this.latestSearch.execute(state.accountId);
     if (latest && (latest.state === 'queued' || latest.state === 'running')) {
       this.lastConnectedAccount = state.accountId;
-      this.nextSyncMs = now + this.autoSyncIntervalSeconds * 1000;
+      this.nextSyncMs = now + intervalSec * 1000;
       this.syncRunning = true;
       return;
     }
@@ -102,7 +131,7 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
     await this.search.execute(state.accountId);
     const stamp = Date.now();
     this.lastSyncAt = new Date(stamp).toISOString();
-    this.nextSyncMs = stamp + this.autoSyncIntervalSeconds * 1000;
+    this.nextSyncMs = stamp + intervalSec * 1000;
   }
 
   private poll() {
@@ -129,6 +158,7 @@ class WorkerLoop implements OnModuleInit, OnApplicationShutdown, AutoSyncMonitor
   async onApplicationShutdown() {
     this.stopped = true;
     clearTimeout(this.timer);
+    this.unsubscribeConnected?.();
     await this.pending;
     await this.browser?.close();
     await this.pool.end();
@@ -141,12 +171,12 @@ export class CoreModule {
     const demo = config.demoMode ? createSimulatedAcademic(config.accountId) : undefined;
     const hasPersonalBrowser = Boolean(config.personalBrowser);
     const proofDir = config.proofDir ?? resolve(config.uploadDir, 'proofs');
-    const autoSyncSeconds = config.autoSyncIntervalSeconds ?? (hasPersonalBrowser ? 180 : 0);
+    const autoSyncSeconds = config.autoSyncIntervalSeconds ?? (hasPersonalBrowser ? 45 : 0);
     const exported = [
       ACCOUNT_ID, ASSIGNMENT_FETCHER, ASSIGNMENT_SENDER, AUTO_SYNC_MONITOR,
       BuscarTareas, ListarTareas, VerTarea, CargarPdf, SolicitarEntrega,
       ConsultarTrabajo, ConsultarUltimaBusqueda, ConsultarRevisionTareas, ConsultarRevisionCuenta,
-      VerificarEntrega, DescartarIntentoEntrega, PersonalNotes,
+      VerificarEntrega, DescartarIntentoEntrega, BorrarEntregaPortal, PersonalNotes,
       PoliticaAutomatizacion, ListarPropuestasAgente, AnalizarComandoEntrega,
       PrepararEntregaAgente, AutorizarPropuestaAgente, RechazarPropuestaAgente, ConsultarCapturaEntrega,
       ...(hasPersonalBrowser ? [PERSONAL_SESSION] : []),
@@ -234,6 +264,11 @@ export class CoreModule {
           useFactory: (jobs: PostgresJobRepository, proofs: LocalProofStore) => new DescartarIntentoEntrega(jobs, proofs),
         },
         {
+          provide: BorrarEntregaPortal, inject: [PostgresTaskRepository, PostgresJobRepository, ASSIGNMENT_SENDER, LocalProofStore],
+          useFactory: (tasks: PostgresTaskRepository, jobs: PostgresJobRepository, sender: AssignmentSender, proofs: LocalProofStore) =>
+            new BorrarEntregaPortal(tasks, jobs, sender, proofs),
+        },
+        {
           provide: PoliticaAutomatizacion, inject: [PostgresAgentAutomationRepository],
           useFactory: (repo: PostgresAgentAutomationRepository) => new PoliticaAutomatizacion(repo),
         },
@@ -266,14 +301,14 @@ export class CoreModule {
         {
           provide: WorkerLoop,
           inject: hasPersonalBrowser
-            ? [Pool, ASSIGNMENT_FETCHER, ASSIGNMENT_SENDER, LocalPdfStore, ACCOUNT_ID, BuscarTareas, ConsultarUltimaBusqueda, PersonalBrowser]
-            : [Pool, ASSIGNMENT_FETCHER, ASSIGNMENT_SENDER, LocalPdfStore, ACCOUNT_ID, BuscarTareas, ConsultarUltimaBusqueda],
+            ? [Pool, ASSIGNMENT_FETCHER, ASSIGNMENT_SENDER, LocalPdfStore, LocalProofStore, ACCOUNT_ID, BuscarTareas, ConsultarUltimaBusqueda, PersonalBrowser]
+            : [Pool, ASSIGNMENT_FETCHER, ASSIGNMENT_SENDER, LocalPdfStore, LocalProofStore, ACCOUNT_ID, BuscarTareas, ConsultarUltimaBusqueda],
           useFactory: (
-            pool: Pool, fetcher: AssignmentFetcher, sender: AssignmentSender, files: LocalPdfStore,
+            pool: Pool, fetcher: AssignmentFetcher, sender: AssignmentSender, files: LocalPdfStore, proofs: LocalProofStore,
             account: string | PersonalSession, search: BuscarTareas, latestSearch: ConsultarUltimaBusqueda,
             browser?: PersonalBrowser,
           ) => new WorkerLoop(
-            new AcademicWorker(new PostgresWorkerRepository(pool), fetcher, sender, files),
+            new AcademicWorker(new PostgresWorkerRepository(pool), fetcher, sender, files, () => new Date(), proofs),
             pool, account, !config.assistedCapture, search, latestSearch, autoSyncSeconds, browser,
           ),
         },

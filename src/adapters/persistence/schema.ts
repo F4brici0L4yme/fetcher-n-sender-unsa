@@ -20,6 +20,7 @@ export const tasks = pgTable('tasks', {
   deadlineDate: date('deadline_date'),
   deadlineAt: zoned('deadline_at'),
   destination: destination('destination').notNull(),
+  portalSubmitted: boolean('portal_submitted').notNull().default(false),
 }, (table) => [
   unique().on(table.accountId, table.externalId),
   check('task_single_deadline', sql`${table.deadlineDate} IS NULL OR ${table.deadlineAt} IS NULL`),

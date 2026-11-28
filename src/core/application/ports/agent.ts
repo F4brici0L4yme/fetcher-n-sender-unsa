@@ -4,6 +4,7 @@ export const AUTO_SYNC_MONITOR = Symbol('AutoSyncMonitor');
 
 export interface AutoSyncMonitor {
   status(): AutoSyncStatus;
+  touchActivity?(): void;
 }
 
 export interface CreateAgentProposalInput {

@@ -1,7 +1,8 @@
 import { normalizeDeadline, visibleDeadline } from '../domain/deadline';
+import { pdfFileNamesMatch } from '../domain/filename';
 import { ApplicationError, CapturedAssignment, DeliveryResult, StoredDeliveryOrder } from '../domain/model';
 import { AssignmentFetcher, AssignmentSender } from './ports/academic';
-import { PdfStore, WorkerRepository, WorkerSession } from './ports/persistence';
+import { PdfStore, ProofStore, WorkerRepository, WorkerSession } from './ports/persistence';
 
 const captureErrors = {
   session_expired: 'Inicia sesión de nuevo en Aula Virtual.',
@@ -28,7 +29,7 @@ function parseAssignment(item: CapturedAssignment): CapturedAssignment {
 function identifiesOrder(result: DeliveryResult, order: StoredDeliveryOrder): boolean {
   return result.state === 'confirmed'
     && URL.parse(result.evidence?.activityUrl ?? '')?.href === order.activityUrl
-    && result.evidence.fileName === order.originalName
+    && pdfFileNamesMatch(result.evidence.fileName, order.originalName)
     && Boolean(result.evidence.visibleStatus?.trim());
 }
 
@@ -39,6 +40,7 @@ export class AcademicWorker {
     private readonly sender: AssignmentSender,
     private readonly files: PdfStore,
     private readonly clock = () => new Date(),
+    private readonly proofs?: ProofStore,
   ) {}
 
   async tick(accountId: string): Promise<void> {
@@ -56,6 +58,7 @@ export class AcademicWorker {
 
   private async search(session: WorkerSession, accountId: string, jobId: string) {
     let assignments: CapturedAssignment[];
+    let submittedExternalIds: string[] = [];
     try {
       const result = await this.fetcher.fetch({ accountId, jobId });
       if (result.kind !== 'success') {
@@ -65,11 +68,19 @@ export class AcademicWorker {
       const now = this.clock();
       assignments = result.assignments.map(parseAssignment)
         .filter(({ deadline }) => visibleDeadline(deadline, now));
+      submittedExternalIds = Array.isArray(result.submittedExternalIds)
+        ? result.submittedExternalIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+        : [];
     } catch (error) {
       await session.failSearch(jobId, error instanceof ApplicationError ? error.message : captureErrors.failed);
       return;
     }
-    await session.completeSearch(jobId, assignments);
+    const outcome = await session.completeSearch(jobId, assignments, submittedExternalIds);
+    if (outcome && Array.isArray(outcome.discardedProofKeys) && this.proofs) {
+      for (const key of outcome.discardedProofKeys) {
+        await this.proofs.discard(key).catch(() => undefined);
+      }
+    }
   }
 
   private async deliver(session: WorkerSession, order: StoredDeliveryOrder, verification: boolean) {

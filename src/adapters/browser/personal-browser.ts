@@ -47,6 +47,7 @@ export class PersonalBrowser implements PersonalSession {
   private context?: BrowserContext;
   private profile?: string;
   private login?: Promise<void>;
+  private activeOperation?: { kind: 'fetch' | 'delivery' | 'remove'; promise: Promise<unknown> };
   private readonly connectedListeners = new Set<(accountId: string) => void>();
 
   onConnected(listener: (accountId: string) => void): () => void {
@@ -173,6 +174,11 @@ export class PersonalBrowser implements PersonalSession {
       this.cancelled = true;
       await this.closeContext();
       await this.login;
+    } else if (this.busy && this.activeOperation?.kind === 'fetch') {
+      const pendingFetch = this.activeOperation.promise;
+      this.cancelled = true;
+      await this.closeContext(false);
+      await pendingFetch.catch(() => undefined);
     }
     this.ensureReady();
     this.busy = true;
@@ -183,7 +189,10 @@ export class PersonalBrowser implements PersonalSession {
       }
       this.state = 'disconnected';
       await this.options.viewer?.stop();
-    } finally { this.busy = false; }
+    } finally {
+      this.cancelled = false;
+      this.busy = false;
+    }
     return this.status();
   }
 
@@ -233,36 +242,49 @@ export class PersonalBrowser implements PersonalSession {
   }
 
   async fetch(order: { jobId: string; accountId: string }): Promise<CaptureResult> {
-    if (!this.ready || this.busy || order.accountId !== this.active) return { kind: 'unavailable' };
+    if (!this.ready || this.busy || this.closing || order.accountId !== this.active) return { kind: 'unavailable' };
     if (this.state !== 'connected') return { kind: 'session_expired' };
     this.busy = true;
-    try {
-      const context = await this.launch(true);
-      await secureContext(context, this.portal, true, { blockHeavyAssets: true });
-      const page = context.pages()[0] ?? await context.newPage();
-      const fetcher = new AulaVirtualFetcher({ accountId: this.active, portalUrl: this.portal, runner: {
-        capture: async () => {
-          try {
-            await page.goto(this.portal, { waitUntil: 'domcontentloaded' });
-            await verifyIdentity(page, this.portal, this.identity);
-            const { assignments, submittedExternalIds } = await captureAssignmentsDetailed(page, this.portal);
-            await verifyIdentity(page, this.portal, this.identity);
-            return { kind: 'success', observedAccountId: this.active, assignments, submittedExternalIds };
-          } catch (error) {
-            if (!(error instanceof SessionExpired)) {
-              console.error(`[personal-browser] capture failed: ${sanitizeErrorDiagnostic(error)}`);
+    this.cancelled = false;
+    const run = (async (): Promise<CaptureResult> => {
+      try {
+        const context = await this.launch(true);
+        if (this.cancelled) return { kind: 'unavailable' };
+        await secureContext(context, this.portal, true, { blockHeavyAssets: true });
+        const page = context.pages()[0] ?? await context.newPage();
+        const fetcher = new AulaVirtualFetcher({ accountId: this.active, portalUrl: this.portal, runner: {
+          capture: async () => {
+            try {
+              await page.goto(this.portal, { waitUntil: 'domcontentloaded' });
+              await verifyIdentity(page, this.portal, this.identity);
+              const { assignments, submittedExternalIds } = await captureAssignmentsDetailed(page, this.portal);
+              await verifyIdentity(page, this.portal, this.identity);
+              return { kind: 'success', observedAccountId: this.active, assignments, submittedExternalIds };
+            } catch (error) {
+              if (this.cancelled) return { kind: 'unavailable' };
+              if (!(error instanceof SessionExpired)) {
+                console.error(`[personal-browser] capture failed: ${sanitizeErrorDiagnostic(error)}`);
+              }
+              await this.trackSessionFailure(error);
+              return { kind: error instanceof SessionExpired ? 'session_expired' : 'failed' };
             }
-            await this.trackSessionFailure(error);
-            return { kind: error instanceof SessionExpired ? 'session_expired' : 'failed' };
-          }
-        },
-      } });
-      return await fetcher.fetch(order);
-    } catch (error) {
-      console.error(`[personal-browser] capture launch failed: ${sanitizeErrorDiagnostic(error)}`);
-      return { kind: 'failed' };
-    }
-    finally { await this.closeContext(); this.busy = false; }
+          },
+        } });
+        return await fetcher.fetch(order);
+      } catch (error) {
+        if (!this.cancelled) {
+          console.error(`[personal-browser] capture launch failed: ${sanitizeErrorDiagnostic(error)}`);
+        }
+        return this.cancelled ? { kind: 'unavailable' } : { kind: 'failed' };
+      }
+      finally {
+        this.activeOperation = undefined;
+        await this.closeContext(this.state === 'connected' && !this.cancelled);
+        this.busy = false;
+      }
+    })();
+    this.activeOperation = { kind: 'fetch', promise: run };
+    return run;
   }
 
   async submit(order: DeliveryOrder): Promise<DeliveryResult> { return this.deliver(order, false); }
@@ -394,8 +416,11 @@ export class PersonalBrowser implements PersonalSession {
 
   async close(): Promise<void> {
     this.closing = true; this.cancelled = true;
-    await this.closeContext();
+    await this.closeContext(false);
     await this.login;
+    if (this.activeOperation?.kind === 'fetch') {
+      await this.activeOperation.promise.catch(() => undefined);
+    }
     await this.options.viewer?.stop().catch(() => undefined);
     this.ready = false;
     this.lock?.release(true);

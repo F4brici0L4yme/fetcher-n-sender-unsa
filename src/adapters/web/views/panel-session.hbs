@@ -220,6 +220,17 @@
                   <span class="status-dot status-dot--warning" aria-hidden="true"></span>
                   <p>Sincronizando tus tareas de DUTIC automáticamente…</p>
                 </div>
+              {{else}}
+                {{#if autoSync.lastError}}
+                  <div class="status-strip status-strip--danger" role="alert">
+                    <span class="status-dot status-dot--danger" aria-hidden="true"></span>
+                    <p>{{autoSync.lastError}}</p>
+                    <form method="post" action="/busquedas">
+                      <input type="hidden" name="accountId" value="{{accountId}}">
+                      <button type="submit" class="btn btn-secondary btn-sm">Reintentar sincronización</button>
+                    </form>
+                  </div>
+                {{/if}}
               {{/if}}
               <div class="connected-summary">
                 <div>

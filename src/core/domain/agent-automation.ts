@@ -26,6 +26,7 @@ export interface AutoSyncStatus {
   lastSyncAt: string | null;
   nextSyncAt: string | null;
   running: boolean;
+  lastError?: string | null;
 }
 
 export function normalizeDeliveryPolicy(value: unknown): AgentDeliveryPolicy {

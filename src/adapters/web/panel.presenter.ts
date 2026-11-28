@@ -145,6 +145,7 @@ export function presentAutoSync(autoSync: AutoSyncStatus | null | undefined) {
       shortLabel: '',
       lastSyncLabel: null as string | null,
       running: false,
+      lastError: null as string | null,
     };
   }
   const minutes = Math.round(autoSync.intervalSeconds / 60);
@@ -161,6 +162,7 @@ export function presentAutoSync(autoSync: AutoSyncStatus | null | undefined) {
     shortLabel,
     lastSyncLabel: formatInstant(autoSync.lastSyncAt),
     running: autoSync.running,
+    lastError: autoSync.lastError ?? null,
   };
 }
 
